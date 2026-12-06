@@ -19,7 +19,76 @@ const METRICAS_VACIAS: MetricasSimulacion = {
   volumenPedidosColapso: null,
 };
 
+/** Aviso breve del sistema (GET /api/simulacion/eventos) */
+export interface EventoSistema {
+  id: number;
+  instante: string | null;
+  tipo: string;
+  mensaje: string;
+}
+
+/** Pedido que llevaba una unidad al averiarse (GET /api/simulacion/averias) */
+export interface PedidoAveria {
+  codigo: string;
+  estado: string | null;
+  unidad: string | null;
+  plazoLimite: string | null;
+  llegadaEstimada: string | null;
+  /** Minutos que faltan para su plazo límite (null si ya se entregó) */
+  holguraMin: number | null;
+  /** Plazo − llegada estimada en minutos: negativo = llegaría tarde */
+  margenMin: number | null;
+}
+
+/** Avería ocurrida, con la holgura de su carga */
+export interface AveriaHistorial {
+  codigo: string;
+  unidad: string | null;
+  tipo: 'TIPO_1' | 'TIPO_2' | 'TIPO_3' | null;
+  instante: string;
+  horaReincorporacion: string | null;
+  finEnElLugar: string | null;
+  resuelta: boolean;
+  estado: string;
+  socorro: string | null;
+  holguraMinimaMin: number | null;
+  margenMinimoMin: number | null;
+  decision: string;
+  pedidos: PedidoAveria[];
+}
+
+/** Conductor comiendo ahora (GET /api/simulacion/refrigerios) */
+export interface RefrigerioEnCurso {
+  unidad: string;
+  tipo: string | null;
+  almacen: string | null;
+  inicio: string;
+  fin: string;
+  /** Minutos simulados que le quedan */
+  restanteMin: number;
+}
+
 export const simulacionApi = {
+  /** Historial de averías de la corrida (más reciente primero) */
+  /** Conductores en su hora de refrigerio (en el almacén) */
+  async refrigerios(): Promise<RefrigerioEnCurso[]> {
+    const response = await apiClient.get<RefrigerioEnCurso[]>('/api/simulacion/refrigerios');
+    return Array.isArray(response.data) ? response.data : [];
+  },
+
+  async historialAverias(): Promise<AveriaHistorial[]> {
+    const response = await apiClient.get<AveriaHistorial[]>('/api/simulacion/averias');
+    return Array.isArray(response.data) ? response.data : [];
+  },
+
+  /** Avisos con id mayor que "desde"; "ultimoId" es el id más reciente que tiene el backend */
+  async consultarEventos(desde: number | null): Promise<{ ultimoId: number; eventos: EventoSistema[] }> {
+    const response = await apiClient.get<{ ultimoId: number; eventos: EventoSistema[] }>('/api/simulacion/eventos', {
+      params: desde !== null ? { desde } : {},
+    });
+    return { ultimoId: response.data?.ultimoId ?? 0, eventos: Array.isArray(response.data?.eventos) ? response.data.eventos : [] };
+  },
+
   async consultarReloj(): Promise<RelojSimuladoData> {
     try {
       const response = await apiClient.get<RelojSimuladoData>('/api/simulacion/reloj');

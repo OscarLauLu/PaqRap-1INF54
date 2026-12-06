@@ -162,7 +162,7 @@ CREATE TABLE unidad_transporte (
 	ubicacion_actual_x INT NULL,
 	ubicacion_actual_y INT NULL,
 	tipo_vehiculo_codigo varchar(2) NOT NULL,
-	CONSTRAINT unidad_transporte_estado_operativo_check CHECK (estado_operativo IN ('DISPONIBLE', 'EN_RUTA', 'EN_MANTENIMIENTO', 'AVERIADA')),
+	CONSTRAINT unidad_transporte_estado_operativo_check CHECK (estado_operativo IN ('DISPONIBLE', 'EN_RUTA', 'EN_MANTENIMIENTO', 'AVERIADA', 'EN_REFRIGERIO')),
 	CONSTRAINT unidad_transporte_pkey PRIMARY KEY (codigo),
 	CONSTRAINT fk5780dss87hi0sbbictcfxuv9j FOREIGN KEY (tipo_vehiculo_codigo) REFERENCES tipo_vehiculo(codigo)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -238,7 +238,7 @@ CREATE TABLE pedidos (
 	tipo_entrega varchar(255) NOT NULL,
 	unidad_asignada_id varchar(255) NULL,
 	cliente_id varchar(255) NULL,
-	CONSTRAINT pedidos_estado_check CHECK (estado IN ('REGISTRADO', 'PLANIFICADO', 'EN_RUTA', 'ENTREGADO', 'CANCELADO')),
+	CONSTRAINT pedidos_estado_check CHECK (estado IN ('PROGRAMADO', 'REGISTRADO', 'PLANIFICADO', 'EN_RUTA', 'ENTREGADO', 'CANCELADO')),
 	CONSTRAINT pedidos_nivel_criticidad_check CHECK (nivel_criticidad IN ('VERDE', 'AMBAR', 'ROJO')),
 	CONSTRAINT pedidos_pkey PRIMARY KEY (id),
 	CONSTRAINT pedidos_tipo_entrega_check CHECK (tipo_entrega IN ('REGULAR_36H', 'PRIORIZADA_18H', 'PRIORIZADA_12H', 'PRIORIZADA_8H', 'PRIORIZADA_4H')),

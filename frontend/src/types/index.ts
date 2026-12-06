@@ -17,7 +17,7 @@ export interface Almacen {
 }
 
 export type TipoVehiculo = 'Auto' | 'Moto' | 'Bicicleta' | string;
-export type EstadoOperativo = 'DISPONIBLE' | 'EN_RUTA' | 'EN_MANTENIMIENTO' | 'AVERIADA';
+export type EstadoOperativo = 'DISPONIBLE' | 'EN_RUTA' | 'EN_MANTENIMIENTO' | 'AVERIADA' | 'EN_REFRIGERIO';
 
 // Coincide con UnidadTransporteDTO.java: la clave es `codigo` (String); el DTO no expone
 // `turno` ni `pedidoAsignado` (eso vive en asignacion_turno / Ruta, se agrega en otro punto).
@@ -39,10 +39,12 @@ export interface UnidadTransporte {
   activo: boolean;
 }
 
-// Coincide exactamente con EstadoPedido.java (RF-33): 5 valores, sin "Reasignado".
-export type EstadoPedido = 'REGISTRADO' | 'PLANIFICADO' | 'EN_RUTA' | 'ENTREGADO' | 'CANCELADO';
+// Coincide exactamente con EstadoPedido.java (RF-33): 6 valores, sin "Reasignado".
+// PROGRAMADO: cargado desde un archivo para más tarde (operación diaria); aún no aparece en el mapa.
+export type EstadoPedido = 'PROGRAMADO' | 'REGISTRADO' | 'PLANIFICADO' | 'EN_RUTA' | 'ENTREGADO' | 'CANCELADO';
 
 export const ESTADO_PEDIDO_LABEL: Record<EstadoPedido, string> = {
+  PROGRAMADO: 'Programado',
   REGISTRADO: 'Por atender',
   PLANIFICADO: 'Planificado',
   EN_RUTA: 'En ruta',
@@ -60,6 +62,8 @@ export interface Pedido {
   criticidad: 'VERDE' | 'AMBAR' | 'ROJO';
   colorCriticidad: string;
   plazoLimite?: string;
+  /** Minutos que faltan para el plazo límite, en hora simulada (null si ya se entregó) */
+  holguraMin?: number | null;
 }
 
 export interface BloqueoVial {

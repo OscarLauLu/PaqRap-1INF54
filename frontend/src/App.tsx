@@ -7,7 +7,10 @@ import { RegistroPage } from './components/registro/RegistroPage';
 import { ConfiguracionPage } from './components/configuracion/ConfiguracionPage';
 import { ReportePage } from './components/reportes/ReportePage';
 import { AlertaColapso } from './components/simulacion/AlertaColapso';
-import { Play, Pause, Square, ChevronLeft, ChevronRight } from 'lucide-react';
+import { useEventosSistema } from './hooks/useEventosSistema';
+import { useHistorialAverias } from './hooks/useHistorialAverias';
+import { useRefrigerios } from './hooks/useRefrigerios';
+import { Play, Pause, Square, ChevronLeft, ChevronRight, ChevronUp, ChevronDown } from 'lucide-react';
 import { setBackend } from './api/client';
 import { simulacionApi } from './api/simulacionApi';
 import { FILTROS_VACIOS, type FiltrosPanel } from './hooks/filtros';
@@ -48,7 +51,8 @@ export const App: React.FC = () => {
 
   const [filtros, setFiltros] = useState<FiltrosPanel>(FILTROS_VACIOS);
 
-  const { almacenes } = useAlmacenes(5000);
+  // Cada 2 s: el stock baja en cuanto sale un vehículo y el semáforo del almacén debe verse al momento
+  const { almacenes } = useAlmacenes(2000);
   const {
     reloj,
     iniciar,
@@ -250,6 +254,16 @@ export const App: React.FC = () => {
   const sinDatos = backend !== 'operacion' && ((duenoDatos !== null && duenoDatos !== escenarioSel) || (motorActivo && duenoDatos === null));
   const ocupadoPor = duenoDatos ? NOMBRE_ESCENARIO[duenoDatos] : null;
 
+  // Últimos 5 eventos del sistema (averías, rescates, bloqueos...) para el cuadro "Eventos" del panel,
+  // y el historial de averías con la holgura de su carga
+  const pantallaConDatos = activeSection === 'simulacion' && !sinDatos;
+  const eventos = useEventosSistema(pantallaConDatos, `${backend}:${escenarioSel}`);
+  const historialAverias = useHistorialAverias(pantallaConDatos, `${backend}:${escenarioSel}`);
+  const refrigerios = useRefrigerios(pantallaConDatos, `${backend}:${escenarioSel}`);
+
+  // Barra superior (tiempos, ▶ ⏸ ■ y velocidad): se puede ocultar, igual que los paneles laterales
+  const [barraVisible, setBarraVisible] = usePersistente<boolean>('paqrap.barraSuperiorVisible', true, (v) => typeof v === 'boolean');
+
   // ---- Reporte diario automático de la Operación día a día (G09) ----
   // Cuando el día de la operación cambia, se genera solo el reporte del día que terminó.
   // Al detener la operación (■) se genera el del día en curso.
@@ -387,7 +401,25 @@ export const App: React.FC = () => {
         {/* Una sola pantalla para la Operación día a día y para las simulaciones (5D y colapso) */}
         {activeSection === 'simulacion' && (
           <main className="flex-1 p-6 md:p-8 flex flex-col w-full h-[calc(100vh-72px)] overflow-hidden">
-            {/* Barra superior con los 4 tiempos (los indicadores globales están sobre el mapa) */}
+            {/* Barra oculta: solo queda la pestaña para volver a mostrarla */}
+            {!barraVisible && (
+              <div className="flex justify-end mb-2 -mt-3">
+                <button
+                  type="button"
+                  onClick={() => setBarraVisible(true)}
+                  title="Mostrar la barra de tiempos y controles"
+                  aria-label="Mostrar la barra de tiempos y controles"
+                  aria-expanded={false}
+                  className="inline-flex items-center gap-1 rounded-b-md border border-t-0 border-line-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-ink-400 shadow-sm hover:text-brand-500"
+                >
+                  <ChevronDown size={14} /> Mostrar barra
+                  {estaPausada && !sinDatos && <span className="ml-1 text-amber-600">· En pausa</span>}
+                </button>
+              </div>
+            )}
+
+            {/* Barra superior con los tiempos y los controles (los indicadores globales están sobre el mapa) */}
+            {barraVisible && (
             <div className="flex flex-wrap justify-between items-center gap-3 mb-4 px-1 text-xs md:text-sm">
               <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
                 {esOperacion ? (
@@ -404,7 +436,12 @@ export const App: React.FC = () => {
                   </>
                 ) : (
                   <>
-                    {/* Simulaciones (5D y Colapso): 4 datos de tiempo */}
+                    {/* Simulaciones (5D y Colapso): inicio elegido + 4 datos de tiempo */}
+                    {/* 0. Fecha y hora de inicio que se eligió en Configuración (no se pierde) */}
+                    <div className="text-ink-400 font-semibold" title="Fecha y hora de inicio elegidas al configurar la simulación">
+                      Inicio: <span className="text-ink-900 font-bold ml-1">{sinDatos || !reloj.instanteInicio ? '--' : new Date(reloj.instanteInicio).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                    </div>
+
                     {/* 1. Momento simulado */}
                     <div className="text-ink-400 font-semibold">
                       Simulado: <span className="text-ink-900 font-bold ml-1">{sinDatos ? '--' : formatFecha(reloj.instanteActual)}</span>
@@ -442,7 +479,7 @@ export const App: React.FC = () => {
                 )}
               </div>
 
-              {/* Controles ▶ ⏸ ■ y velocidad: en la operación diaria y en las simulaciones */}
+              {/* Controles: ▶ ■ en operación y simulaciones; ⏸ y velocidad solo en simulaciones */}
               {(
                 <div className="flex items-center gap-2">
                   {sinDatos && (
@@ -463,17 +500,19 @@ export const App: React.FC = () => {
                     <Play size={16} fill="currentColor" />
                   </button>
 
-                  {/* ⏸ Pausa; si ya está en pausa queda marcado y otro clic continúa */}
-                  <button
-                    onClick={pausarOReanudar}
-                    disabled={!motorActivo || cambiandoPausa}
-                    title={estaPausada ? 'En pausa: clic para continuar' : 'Pausar simulación'}
-                    aria-label={estaPausada ? 'Continuar simulación' : 'Pausar simulación'}
-                    aria-pressed={estaPausada}
-                    className={`${botonControl} ${estaPausada ? 'bg-brand-100' : ''}`}
-                  >
-                    <Pause size={16} fill="currentColor" />
-                  </button>
+                  {/* ⏸ Pausa: solo en simulaciones; la operación día a día es en tiempo real y no se detiene */}
+                  {!esOperacion && (
+                    <button
+                      onClick={pausarOReanudar}
+                      disabled={!motorActivo || cambiandoPausa}
+                      title={estaPausada ? 'En pausa: clic para continuar' : 'Pausar simulación'}
+                      aria-label={estaPausada ? 'Continuar simulación' : 'Pausar simulación'}
+                      aria-pressed={estaPausada}
+                      className={`${botonControl} ${estaPausada ? 'bg-brand-100' : ''}`}
+                    >
+                      <Pause size={16} fill="currentColor" />
+                    </button>
+                  )}
 
                   {/* ■ Simulación: finaliza y lleva a Reportes · Operación diaria: solo la detiene */}
                   <button
@@ -486,7 +525,8 @@ export const App: React.FC = () => {
                     <Square size={16} fill="currentColor" />
                   </button>
 
-                  {(() => {
+                  {/* Velocidad: solo en simulaciones (la operación es en tiempo real, sin aceleración) */}
+                  {!esOperacion && (() => {
                     const factorBase = escenarioSel === 'SIMULACION_5D' ? 150 : escenarioSel === 'COLAPSO_LOGISTICO' ? 50 : 1;
                     const factorEff = Math.round(factorBase * Number(speed));
                     const eqTexto = factorEff >= 60 ? `${(factorEff / 60).toFixed(1)} min` : `${factorEff} s`;
@@ -510,9 +550,22 @@ export const App: React.FC = () => {
                       </select>
                     );
                   })()}
+
+                  {/* Ocultar la barra para que el mapa gane espacio */}
+                  <button
+                    type="button"
+                    onClick={() => setBarraVisible(false)}
+                    title="Ocultar la barra"
+                    aria-label="Ocultar la barra de tiempos y controles"
+                    aria-expanded={true}
+                    className="w-7 h-9 flex items-center justify-center rounded-md text-ink-400 hover:text-brand-500 hover:bg-brand-50 transition-colors"
+                  >
+                    <ChevronUp size={16} />
+                  </button>
                 </div>
               )}
             </div>
+            )}
 
             {/* El mapa mantiene su alto. Al abrir el panel, el mapa se achica (ya no se esconde
                 detrás del panel), así siempre se puede recorrer toda la ciudad. */}
@@ -582,9 +635,13 @@ export const App: React.FC = () => {
                         if (uCod) setSelectedUnidadCodigo(uCod);
                       }}
                       rutas={rutasMapa}
+                      rutasDetalle={sinDatos ? [] : rutasApiData}
                       modo={esOperacion ? 'operacion' : 'simulacion'}
                       filtros={filtros}
                       onCambiarFiltros={setFiltros}
+                      eventos={sinDatos ? [] : eventos}
+                      historialAverias={sinDatos ? [] : historialAverias}
+                      refrigerios={sinDatos ? [] : refrigerios}
                     />
                   </div>
                 </div>

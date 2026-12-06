@@ -1,7 +1,8 @@
 package com.paqrap.logistics.planificacion.algoritmo;
 
 import com.paqrap.logistics.flota.model.EstadoOperativo;
-import com.paqrap.logistics.flota.model.Turno;
+import com.paqrap.logistics.flota.model.ControlRefrigerios;
+import com.paqrap.logistics.flota.model.VentanaRefrigerio;
 import com.paqrap.logistics.flota.model.UnidadTransporte;
 import com.paqrap.logistics.pedidos.model.Pedido;
 import com.paqrap.logistics.planificacion.algoritmo.aco.ConfigACO;
@@ -20,6 +21,8 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -84,6 +87,19 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
 
     @Override
     public List<Ruta> construirSolucion(List<Pedido> pedidos, List<UnidadTransporte> flota, RedVial red) {
+        return construirSolucion(pedidos, flota, red, null, null);
+    }
+
+    /**
+     * Construye las rutas saliendo desde {@code instante} (la hora real del ciclo de planificación) y
+     * respetando el refrigerio de cada conductor (RF-44): la pausa NO se suma a los viajes ni a las entregas;
+     * se aplica solo cuando la unidad vuelve al almacén, antes de su siguiente salida. Una unidad cuyo
+     * conductor aún no come no recibe una ruta que la haga volver después de su ventana: esos pedidos
+     * quedan para otra unidad.
+     */
+    @Override
+    public List<Ruta> construirSolucion(List<Pedido> pedidos, List<UnidadTransporte> flota, RedVial red,
+                                        LocalDateTime instante, ControlRefrigerios refrigerios) {
         if (pedidos == null || pedidos.isEmpty() || flota == null || flota.isEmpty()) {
             return new ArrayList<>();
         }
@@ -91,12 +107,16 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
         log.info("Ejecutando {} con {} pedidos y {} unidades disponibles...",
                 obtenerNombre(), pedidos.size(), flota.size());
 
-        LocalDateTime horaSimulada = pedidos.stream()
+        // Sin instante se mantiene el comportamiento histórico (pruebas y benchmark): desde el pedido más antiguo
+        LocalDateTime horaSimulada = instante != null ? instante : pedidos.stream()
                 .map(Pedido::getFechaHoraRegistro)
                 .filter(java.util.Objects::nonNull)
                 .min(LocalDateTime::compareTo)
                 .orElse(LocalDateTime.now());
-                
+        boolean conRefrigerio = refrigerios != null && instante != null;
+        // Turnos (unidad|turno) ya cubiertos: se copian para simular los refrigerios que este plan provoca
+        Set<String> comidas = conRefrigerio ? refrigerios.copiaComidas() : new HashSet<>();
+
         List<Pedido> pedidosPendientes = new ArrayList<>(pedidos);
         List<Ruta> rutasGeneradas = new ArrayList<>();
         double costoTotalGlobal = 0.0;
@@ -106,7 +126,17 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
         Map<UnidadTransporte, Nodo> vehiculoUbicacionActual = new HashMap<>();
         
         for (UnidadTransporte v : flota) {
-            vehiculoDisponibleDesde.put(v, horaSimulada);
+            LocalDateTime desde = horaSimulada;
+            if (conRefrigerio) {
+                LocalDateTime finRefrigerio = refrigerios.finRefrigerio(v.getCodigo());
+                if (finRefrigerio != null && finRefrigerio.isAfter(desde)) {
+                    desde = finRefrigerio;              // está comiendo: sale cuando termine
+                } else if (!comio(comidas, v, desde) && VentanaRefrigerio.puedeIniciar(v.getCodigo(), desde)) {
+                    marcarComida(comidas, v, desde);    // libre en el almacén y en su ventana: come primero
+                    desde = desde.plusMinutes(VentanaRefrigerio.DURACION_MIN);
+                }
+            }
+            vehiculoDisponibleDesde.put(v, desde);
             Ubicacion ubicacionVehiculo = v.getUbicacionActual() != null ? v.getUbicacionActual() : new Ubicacion(27, 14);
             Nodo nodo = red.obtenerNodo(ubicacionVehiculo.getPosX(), ubicacionVehiculo.getPosY());
             if (nodo == null) nodo = new Nodo(27, 14);
@@ -129,15 +159,20 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
 
             for (UnidadTransporte vehiculo : flota) {
                 if (pedidosPendientes.isEmpty()) break;
-                if (!vehiculo.isActivo() || (vehiculo.getEstadoOperativo() != null && vehiculo.getEstadoOperativo() != EstadoOperativo.DISPONIBLE)) {
+                if (!vehiculo.isActivo() || (vehiculo.getEstadoOperativo() != null
+                        && vehiculo.getEstadoOperativo() != EstadoOperativo.DISPONIBLE
+                        && !(conRefrigerio && vehiculo.getEstadoOperativo() == EstadoOperativo.EN_REFRIGERIO))) {
                     continue;
                 }
 
                 LocalDateTime tiempoInicio = vehiculoDisponibleDesde.get(vehiculo);
                 Nodo nodoOrigen = vehiculoUbicacionActual.get(vehiculo);
+                // Debe volver a tiempo para que su conductor coma dentro de su ventana (RF-44)
+                LocalDateTime limiteRetorno = conRefrigerio
+                        ? VentanaRefrigerio.limiteRetorno(tiempoInicio, comio(comidas, vehiculo, tiempoInicio)) : null;
 
                 // Construir la mejor ruta para este vehículo usando ACO
-                Ruta rutaVehiculo = runAcoParaVehiculo(vehiculo, nodoOrigen, pedidosPendientes, red, tiempoInicio);
+                Ruta rutaVehiculo = runAcoParaVehiculo(vehiculo, nodoOrigen, pedidosPendientes, red, tiempoInicio, limiteRetorno);
                 
                 if (rutaVehiculo != null && !rutaVehiculo.getParadas().isEmpty()) {
                     rutasGeneradas.add(rutaVehiculo);
@@ -151,6 +186,11 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
 
                     // Actualizar el tiempo de disponibilidad (vuelve al almacén o termina su ruta)
                     LocalDateTime nuevoTiempo = tiempoInicio.plusMinutes(rutaVehiculo.getTiempoEstimadoMin());
+                    // De vuelta en el almacén, sin entregas: si le toca, come antes de volver a salir (RF-44)
+                    if (conRefrigerio && !comio(comidas, vehiculo, nuevoTiempo) && VentanaRefrigerio.puedeIniciar(vehiculo.getCodigo(), nuevoTiempo)) {
+                        marcarComida(comidas, vehiculo, nuevoTiempo);
+                        nuevoTiempo = nuevoTiempo.plusMinutes(VentanaRefrigerio.DURACION_MIN);
+                    }
                     vehiculoDisponibleDesde.put(vehiculo, nuevoTiempo);
                 }
             }
@@ -167,11 +207,27 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
         return rutasGeneradas;
     }
 
+    private static boolean comio(Set<String> comidas, UnidadTransporte v, LocalDateTime t) {
+        return comidas.contains(v.getCodigo() + "|" + VentanaRefrigerio.claveTurno(t));
+    }
+
+    private static void marcarComida(Set<String> comidas, UnidadTransporte v, LocalDateTime t) {
+        comidas.add(v.getCodigo() + "|" + VentanaRefrigerio.claveTurno(t));
+    }
+
     /**
      * Optimiza y construye la mejor ruta multi-parada para UN vehículo a partir de pedidos pendientes.
      */
     public Ruta runAcoParaVehiculo(UnidadTransporte vehiculo, Nodo origen, List<Pedido> pedidosPendientes,
                                    RedVial red, LocalDateTime horaInicio) {
+        return runAcoParaVehiculo(vehiculo, origen, pedidosPendientes, red, horaInicio, null);
+    }
+
+    /**
+     * @param limiteRetorno hora máxima de regreso al almacén (refrigerio del conductor); null = sin límite
+     */
+    public Ruta runAcoParaVehiculo(UnidadTransporte vehiculo, Nodo origen, List<Pedido> pedidosPendientes,
+                                   RedVial red, LocalDateTime horaInicio, LocalDateTime limiteRetorno) {
         int pedidosCriticos = (int) pedidosPendientes.stream()
                 .filter(o -> {
                     Duration h = o.calcularHolgura(horaInicio);
@@ -190,7 +246,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                     .parallel()
                     .mapToObj(k -> {
                         Hormiga ant = new Hormiga();
-                        construirRuta(ant, vehiculo, origen, pedidosPendientes, red, tInicio);
+                        construirRuta(ant, vehiculo, origen, pedidosPendientes, red, tInicio, limiteRetorno);
                         return ant;
                     })
                     .collect(java.util.stream.Collectors.toList());
@@ -220,7 +276,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
     }
 
     private void construirRuta(Hormiga ant, UnidadTransporte vehiculo, Nodo origen, List<Pedido> pedidosPendientes,
-                               RedVial red, LocalDateTime horaInicio) {
+                               RedVial red, LocalDateTime horaInicio, LocalDateTime limiteRetorno) {
         Nodo current = origen;
         LocalDateTime tiempo = horaInicio;
         double velocidadKmH = (vehiculo.getTipo() != null && vehiculo.getTipo().getVelocidadPromedioKmH() > 0)
@@ -270,10 +326,14 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
 
                 double tiempoViajeHoras = d / velocidadKmH;
                 long minutosViaje = (long) Math.ceil(tiempoViajeHoras * 60.0);
-                LocalDateTime llegada = Turno.ajustarPorAlimentacion(tiempo, minutosViaje);
+                // El refrigerio ya no se suma al viaje: se toma en el almacén, entre rutas (RF-44)
+                LocalDateTime llegada = tiempo.plusMinutes(minutosViaje);
 
                 if (o.getPlazoLimiteEntrega() != null && llegada.isAfter(o.getPlazoLimiteEntrega())) {
                     continue; // ya no cumpliría el plazo comprometido (RF-08)
+                }
+                if (limiteRetorno != null && !puedeVolverATiempo(nodoCliente, origen, llegada, velocidadKmH, limiteRetorno)) {
+                    continue; // su conductor se quedaría sin refrigerio: lo atiende otra unidad
                 }
 
                 candidatos.add(o);
@@ -304,7 +364,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
             ant.setDistanciaAcumuladaKm(ant.getDistanciaAcumuladaKm() + d);
 
             current = nodoElegido;
-            tiempo = Turno.ajustarPorAlimentacion(llegada, 60); // 60 min de servicio + pausa de alimentación si aplica (RF-09, RF-44)
+            tiempo = llegada.plusMinutes(60); // 60 min de servicio (RF-09)
         }
         if (!ant.getPedidosAtendidos().isEmpty()) {
             double dRetorno = red.distanciaMinima(current, origen, tiempo);
@@ -312,10 +372,22 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                 ant.setDistanciaAcumuladaKm(ant.getDistanciaAcumuladaKm() + dRetorno);
                 ant.setCostoAcumulado(ant.getCostoAcumulado() + (dRetorno * costoKm));
                 long minRetorno = (long) Math.ceil((dRetorno / velocidadKmH) * 60.0);
-                tiempo = Turno.ajustarPorAlimentacion(tiempo, minRetorno);
+                tiempo = tiempo.plusMinutes(minRetorno);
             }
         }
         ant.setTiempoAcumuladoMin((int) Duration.between(horaInicio, tiempo).toMinutes());
+    }
+
+    /**
+     * true si, tras entregar en {@code cliente} (60 min de servicio), la unidad alcanza a volver al almacén
+     * antes de {@code limite}. Se estima con la distancia ortogonal más un margen de 15 min por los desvíos
+     * de bloqueos: es una cota rápida, se evalúa por cada candidato de cada hormiga.
+     */
+    private static boolean puedeVolverATiempo(Nodo cliente, Nodo almacen, LocalDateTime llegada,
+                                              double velocidadKmH, LocalDateTime limite) {
+        int km = Math.abs(cliente.getX() - almacen.getX()) + Math.abs(cliente.getY() - almacen.getY());
+        long minRetorno = (long) Math.ceil(km / velocidadKmH * 60.0) + 15;
+        return !llegada.plusMinutes(60 + minRetorno).isAfter(limite);
     }
 
     private Pedido seleccionarSiguientePedido(Nodo current, double costoPorKm, List<Pedido> candidatos,

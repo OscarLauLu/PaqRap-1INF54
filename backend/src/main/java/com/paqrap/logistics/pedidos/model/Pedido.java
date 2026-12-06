@@ -132,7 +132,7 @@ public class Pedido {
      * Determina si el pedido puede ser editado o cancelado (solo en estado REGISTRADO, RF-35, RF-36).
      */
     public boolean esModificable() {
-        return this.estado == EstadoPedido.REGISTRADO;
+        return this.estado != null && this.estado.esModificable();
     }
 
     /**

@@ -1,6 +1,7 @@
-import React, { useRef, useState } from 'react';
-import { Car, ClipboardList, Construction, Loader2, Upload, Wrench } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Car, ClipboardList, Construction, Loader2, RotateCcw, Trash2, Upload, Wrench } from 'lucide-react';
 import { usePedidosRegistro } from '../../hooks/usePedidosRegistro';
+import { usePedidosOcultos } from '../../hooks/usePedidosOcultos';
 import type { NuevoPedidoDatos } from '../../types/registro';
 import { archivosApi } from '../../api/archivosApi';
 import { pedidosApi } from '../../api/pedidosApi';
@@ -25,6 +26,35 @@ export const RegistroPage: React.FC = () => {
   const [subiendoArchivo, setSubiendoArchivo] = useState(false);
   const { pedidos, cargando, registrar, recargar } = usePedidosRegistro();
   const inputArchivo = useRef<HTMLInputElement>(null);
+  const { ocultos, ocultar, mostrarTodos } = usePedidosOcultos();
+  const [seleccionados, setSeleccionados] = useState<Set<string>>(new Set());
+
+  // Lista que se ve: sin los pedidos que el operador quitó (solo visual, siguen en la base de datos)
+  const visibles = useMemo(() => pedidos.filter((p) => !ocultos.has(p.codigo)), [pedidos, ocultos]);
+  const ocultosEnLista = pedidos.length - visibles.length;
+  const marcados = useMemo(
+    () => visibles.filter((p) => seleccionados.has(p.codigo)).map((p) => p.codigo),
+    [visibles, seleccionados],
+  );
+
+  const alternarSeleccion = (codigo: string) =>
+    setSeleccionados((prev) => {
+      const sig = new Set(prev);
+      if (!sig.delete(codigo)) sig.add(codigo);
+      return sig;
+    });
+  const seleccionarTodos = (marcar: boolean) =>
+    setSeleccionados(marcar ? new Set(visibles.map((p) => p.codigo)) : new Set());
+  const quitar = (codigos: string[]) => {
+    ocultar(codigos);
+    setSeleccionados((prev) => new Set([...prev].filter((c) => !codigos.includes(c))));
+  };
+  const quitarMarcados = () => {
+    const ok = window.confirm(
+      `¿Quitar ${marcados.length} pedido(s) de la lista?\n\nSolo se ocultan en esta pantalla: no se borran de la base de datos ni afectan al mapa ni a la planificación.`,
+    );
+    if (ok) quitar(marcados);
+  };
 
   const handleRegistrar = async (datos: NuevoPedidoDatos) => {
     const nuevo = await registrar(datos);
@@ -41,11 +71,18 @@ export const RegistroPage: React.FC = () => {
     if (!archivo) return;
     setSubiendoArchivo(true);
     try {
-      const cargados = await pedidosApi.subirArchivo(archivo);
+      const r = await pedidosApi.subirArchivo(archivo);
       recargar();
-      setMensaje(`Archivo "${archivo.name}" procesado: ${cargados.length} pedido(s) registrados en el servidor.`);
+      const partes = [`${r.registradosAhora} registrado(s) ahora`];
+      if (r.programados > 0) {
+        const desde = r.proximoProgramado ? formatFechaHora(r.proximoProgramado) : '';
+        const hasta = r.ultimoProgramado ? formatFechaHora(r.ultimoProgramado) : '';
+        partes.push(`${r.programados} entrarán a su hora de registro (${desde === hasta ? desde : `del ${desde} al ${hasta}`})`);
+      }
+      if (r.omitidosVencidos > 0) partes.push(`${r.omitidosVencidos} omitido(s) porque su plazo ya venció`);
+      setMensaje(`Archivo "${archivo.name}" procesado: ${partes.join(', ')}.`);
     } catch {
-      setMensaje('No se pudo procesar el archivo de pedidos. Revisa el formato (##d##h##m,posX,posY,idCliente,cant,plazo).');
+      setMensaje('No se pudo procesar el archivo de pedidos. Revisa el formato (##d##h##m:posX,posY,idCliente,cant,plazo, o sin fecha: posX,posY,idCliente,cant,plazo).');
     } finally {
       setSubiendoArchivo(false);
     }
@@ -122,7 +159,39 @@ export const RegistroPage: React.FC = () => {
               <ClipboardList className="w-5 h-5 text-brand-500" />
               Lista de pedidos
             </h2>
-            <TablaPedidos pedidos={pedidos} cargando={cargando} />
+            <div className="mb-3 flex flex-wrap items-center gap-3 text-sm">
+              <button
+                type="button"
+                onClick={quitarMarcados}
+                disabled={marcados.length === 0}
+                className="flex items-center gap-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:bg-gray-300 disabled:text-gray-500 text-white font-semibold px-4 py-2 transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+                Eliminar seleccionados{marcados.length > 0 ? ` (${marcados.length})` : ''}
+              </button>
+              <span className="text-ink-400">
+                {visibles.length} pedido(s) en la lista
+                {ocultosEnLista > 0 && ` · ${ocultosEnLista} oculto(s)`}
+              </span>
+              {ocultosEnLista > 0 && (
+                <button
+                  type="button"
+                  onClick={mostrarTodos}
+                  className="flex items-center gap-1.5 text-brand-600 hover:text-brand-700 font-semibold"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  Mostrar ocultos
+                </button>
+              )}
+            </div>
+            <TablaPedidos
+              pedidos={visibles}
+              cargando={cargando}
+              seleccionados={seleccionados}
+              onSeleccionar={alternarSeleccion}
+              onSeleccionarTodos={seleccionarTodos}
+              onEliminar={(codigo) => quitar([codigo])}
+            />
           </div>
         </>
       )}

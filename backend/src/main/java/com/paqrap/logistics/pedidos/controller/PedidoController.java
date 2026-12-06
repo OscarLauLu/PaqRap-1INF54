@@ -4,6 +4,7 @@ import com.paqrap.logistics.common.service.ArchivoStorageService;
 import com.paqrap.logistics.pedidos.dto.ActualizarPedidoDTO;
 import com.paqrap.logistics.pedidos.dto.CrearPedidoDTO;
 import com.paqrap.logistics.pedidos.dto.PedidoDTO;
+import com.paqrap.logistics.pedidos.dto.ResultadoCargaPedidosDTO;
 import com.paqrap.logistics.pedidos.model.EstadoPedido;
 import com.paqrap.logistics.pedidos.service.PedidoService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -38,13 +39,14 @@ public class PedidoController {
 
     @PostMapping("/cargar")
     @Operation(summary = "Cargar archivo de pedidos ya presente en el servidor (RF-26, RF-64)")
-    public ResponseEntity<List<PedidoDTO>> cargarArchivoPedidos(@RequestParam String rutaArchivo) {
+    public ResponseEntity<ResultadoCargaPedidosDTO> cargarArchivoPedidos(@RequestParam String rutaArchivo) {
         return ResponseEntity.ok(pedidoService.cargarArchivoPedidos(rutaArchivo));
     }
 
     @PostMapping("/subir-archivo")
-    @Operation(summary = "Subir un archivo de pedidos desde el navegador y registrar los pedidos (RF-26, RF-64)")
-    public ResponseEntity<List<PedidoDTO>> subirArchivoPedidos(@RequestParam("archivo") MultipartFile archivo) throws java.io.IOException {
+    @Operation(summary = "Subir un archivo de pedidos desde el navegador y registrar los pedidos (RF-26, RF-64)",
+            description = "Operación diaria: se registran ahora los pedidos dentro de su ventana, los futuros entran a su hora de registro y los vencidos se omiten.")
+    public ResponseEntity<ResultadoCargaPedidosDTO> subirArchivoPedidos(@RequestParam("archivo") MultipartFile archivo) throws java.io.IOException {
         String rutaGuardada = archivoStorageService.guardar(archivo, "pedidos");
         return ResponseEntity.ok(pedidoService.cargarArchivoPedidos(rutaGuardada));
     }

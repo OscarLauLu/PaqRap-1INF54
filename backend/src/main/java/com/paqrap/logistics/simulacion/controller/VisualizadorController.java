@@ -63,7 +63,7 @@ public class VisualizadorController {
             @RequestHeader(value = "X-Simulation-Session-Id", required = false) String sessionId) {
         SimulacionSession sesion = sessionManager.obtenerSesion(sessionId);
         if (sesion != null && sesion.getEstado() != EstadoEjecucion.CONFIGURADA) {
-            return ResponseEntity.ok(sesion.obtenerPedidosMap());
+            return ResponseEntity.ok(sesion.obtenerPedidosMap(configuracionSemaforo));
         }
         return ResponseEntity.ok(visualizador.obtenerPedidosConSemaforo());
     }

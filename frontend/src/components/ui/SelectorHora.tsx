@@ -12,6 +12,9 @@ interface Props {
 const dos = (n: number) => String(n).padStart(2, '0');
 const HORAS = Array.from({ length: 12 }, (_, i) => i + 1);
 const MINUTOS = Array.from({ length: 12 }, (_, i) => i * 5);
+/** Alto ideal del panel (19 rem) y margen contra los bordes de la ventana */
+const ALTO_PANEL = 304;
+const MARGEN = 8;
 
 /** "HH:MM" (24 h) → { h12, min, pm } */
 const separar = (v: string) => {
@@ -79,7 +82,7 @@ export const SelectorHora: React.FC<Props> = ({ value, onChange, ariaLabel = 'Ho
   const [abierto, setAbierto] = useState(false);
   const [texto, setTexto] = useState(formatear(value));
   const [borrador, setBorrador] = useState({ h12: 8, min: 0, pm: false });
-  const [pos, setPos] = useState({ top: 0, left: 0, width: 0 });
+  const [pos, setPos] = useState({ top: 0, left: 0, width: 0, alto: ALTO_PANEL });
   const cajaRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -124,7 +127,19 @@ export const SelectorHora: React.FC<Props> = ({ value, onChange, ariaLabel = 'Ho
     }
     escritoRef.current = false;
     const r = cajaRef.current?.getBoundingClientRect();
-    if (r) setPos({ top: r.bottom + 8, left: r.left, width: r.width });
+    if (r) {
+      // Se abre hacia donde haya más espacio y se ajusta al alto disponible: así el ✓ y la ✗ nunca quedan fuera de pantalla
+      const abajo = window.innerHeight - r.bottom - MARGEN * 2;
+      const arriba = r.top - MARGEN * 2;
+      const haciaAbajo = arriba < ALTO_PANEL && abajo > arriba;
+      const alto = Math.max(160, Math.min(ALTO_PANEL, haciaAbajo ? abajo : arriba));
+      setPos({
+        top: haciaAbajo ? r.bottom + MARGEN : r.top - MARGEN - alto,
+        left: r.left,
+        width: r.width,
+        alto,
+      });
+    }
     setAbierto(true);
   };
 
@@ -219,8 +234,8 @@ export const SelectorHora: React.FC<Props> = ({ value, onChange, ariaLabel = 'Ho
             ref={panelRef}
             role="dialog"
             aria-label="Selector de hora"
-            style={{ position: 'fixed', top: pos.top, left: pos.left, width: pos.width }}
-            className="z-50 flex h-[19rem] flex-col rounded-xl border border-gray-200 bg-white shadow-xl overflow-hidden"
+            style={{ position: 'fixed', top: pos.top, left: pos.left, width: pos.width, height: pos.alto }}
+            className="z-50 flex flex-col rounded-xl border border-gray-200 bg-white shadow-xl overflow-hidden"
           >
             <div className="flex min-h-0 flex-1 divide-x divide-gray-100 px-1 pt-1">
               <Columna
@@ -247,7 +262,7 @@ export const SelectorHora: React.FC<Props> = ({ value, onChange, ariaLabel = 'Ho
                 ]}
               />
             </div>
-            <div className="grid grid-cols-2 border-t border-gray-100">
+            <div className="grid shrink-0 grid-cols-2 border-t border-gray-100">
               <button
                 type="button"
                 onClick={() => {

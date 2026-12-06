@@ -1,6 +1,7 @@
 package com.paqrap.logistics.simulacion.controller;
 
 import com.paqrap.logistics.common.exception.ResourceNotFoundException;
+import com.paqrap.logistics.simulacion.model.EstadoEjecucion;
 import com.paqrap.logistics.simulacion.model.MotorSimulacion;
 import com.paqrap.logistics.simulacion.model.ParametrosSimulacion;
 import com.paqrap.logistics.simulacion.model.RelojSimulado;
@@ -46,6 +47,10 @@ public class SimulacionController {
             sessionManager.configurarSesion(sesion, params);
             return ResponseEntity.ok("Sesión de simulación configurada exitosamente.");
         }
+        if (operacionEnMarcha()) {
+            // La operación diaria corre siempre en la hora actual: reconfigurarla la detendría
+            return ResponseEntity.ok("La operación día a día ya está en marcha; no requiere configuración.");
+        }
         motorSimulacion.configurar(params);
         return ResponseEntity.ok("Motor de simulación configurado exitosamente.");
     }
@@ -60,7 +65,55 @@ public class SimulacionController {
             ResultadoSimulacion res = sessionManager.iniciarSesion(sesion, escenario);
             return ResponseEntity.ok(res);
         }
+        if (operacionEnMarcha()) {
+            // Entrar a la operación diaria no la reinicia: seguir con la que ya corre conserva sus
+            // pedidos y rutas (antes se reiniciaba y cancelaba los pedidos registrados)
+            ResultadoSimulacion actual = new ResultadoSimulacion();
+            actual.setEscenario(TipoEscenario.DIA_A_DIA.name());
+            actual.setFechaHoraInicio(relojSimulado.getInstanteInicio());
+            return ResponseEntity.ok(actual);
+        }
         return ResponseEntity.ok(motorSimulacion.ejecutar(escenario));
+    }
+
+    /** true si esta instancia es la de operación y la operación día a día ya está corriendo (o en pausa). */
+    private boolean operacionEnMarcha() {
+        return motorSimulacion.esModoOperacion()
+                && (motorSimulacion.getEstado() == EstadoEjecucion.EN_EJECUCION
+                || motorSimulacion.getEstado() == EstadoEjecucion.PAUSADA);
+    }
+
+    @GetMapping("/eventos")
+    @Operation(summary = "Avisos recientes del sistema para el mapa (averías, rescates, bloqueos, planificación)",
+            description = "Devuelve los eventos con id mayor que 'desde'. 'ultimoId' permite pedir solo los nuevos en la siguiente consulta.")
+    public ResponseEntity<Map<String, Object>> consultarEventos(
+            @RequestParam(required = false) Long desde,
+            @RequestHeader(value = "X-Simulation-Session-Id", required = false) String sessionId) {
+        SimulacionSession sesion = sessionManager.obtenerSesion(sessionId);
+        com.paqrap.logistics.simulacion.model.RegistroEventos registro =
+                (sesion != null) ? sesion.getEventos() : motorSimulacion.getEventos();
+        Map<String, Object> resp = new HashMap<>();
+        resp.put("ultimoId", registro.getUltimoId());
+        resp.put("eventos", registro.desde(desde));
+        return ResponseEntity.ok(resp);
+    }
+
+    @GetMapping("/averias")
+    @Operation(summary = "Historial de averías con la holgura de los pedidos de cada unidad",
+            description = "Para cada avería: tipo, estado, socorro, pedidos que llevaba la unidad, su plazo, llegada estimada y holgura (min).")
+    public ResponseEntity<java.util.List<Map<String, Object>>> historialAverias(
+            @RequestHeader(value = "X-Simulation-Session-Id", required = false) String sessionId) {
+        SimulacionSession sesion = sessionManager.obtenerSesion(sessionId);
+        return ResponseEntity.ok(sesion != null ? sesion.obtenerHistorialAverias() : motorSimulacion.obtenerHistorialAverias());
+    }
+
+    @GetMapping("/refrigerios")
+    @Operation(summary = "Conductores en su hora de refrigerio",
+            description = "Unidades cuyo conductor come ahora en el almacén: tipo, almacén, inicio, fin y minutos restantes.")
+    public ResponseEntity<java.util.List<Map<String, Object>>> refrigerios(
+            @RequestHeader(value = "X-Simulation-Session-Id", required = false) String sessionId) {
+        SimulacionSession sesion = sessionManager.obtenerSesion(sessionId);
+        return ResponseEntity.ok(sesion != null ? sesion.obtenerRefrigerios() : motorSimulacion.obtenerRefrigerios());
     }
 
     @PostMapping("/detener")
@@ -84,6 +137,10 @@ public class SimulacionController {
         if (sesion != null) {
             sessionManager.pausarSesion(sesion);
             return ResponseEntity.ok("Simulación de sesión pausada.");
+        }
+        if (motorSimulacion.esModoOperacion()) {
+            // La operación día a día es en tiempo real: no se puede detener el tiempo
+            return ResponseEntity.status(409).body("La operación día a día es en tiempo real: no se puede pausar.");
         }
         motorSimulacion.pausar();
         return ResponseEntity.ok("Simulación pausada.");
@@ -111,6 +168,10 @@ public class SimulacionController {
         if (sesion != null) {
             sessionManager.cambiarVelocidadSesion(sesion, factor);
         } else {
+            if (motorSimulacion.esModoOperacion()) {
+                // Tiempo real: sin aceleración
+                return ResponseEntity.status(409).body("La operación día a día es en tiempo real: no se puede acelerar.");
+            }
             motorSimulacion.cambiarVelocidad(factor);
         }
         return ResponseEntity.ok("Velocidad actualizada a " + factor + "x");
