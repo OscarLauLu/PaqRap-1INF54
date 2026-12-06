@@ -11,7 +11,7 @@ interface Props {
   unidades: UnidadTransporte[];
   pedidos: Pedido[];
   selectedUnidadCodigo?: string | null;
-  onSelectUnidad?: (codigo: string) => void;
+  onSelectUnidad?: (codigo: string | null) => void;
   /** true = el motor corre con otro escenario (o uno desconocido): no se muestran datos en vivo. */
   sinDatos: boolean;
   /** Nombre del escenario que ocupa el motor, si se sabe. */

@@ -83,3 +83,15 @@ body {
 [class*="border-(--color-ink-300)"], .border-ink-300 { border-color: #c5c7cd !important; }
 
 
+
+/* Aviso breve de eventos del sistema (barra superior del mapa): entra deslizándose */
+@keyframes aviso-evento-entrada {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.aviso-evento {
+  animation: aviso-evento-entrada 250ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .aviso-evento { animation: none; }
+}

@@ -14,6 +14,13 @@ interface ListaEnviosPanelProps {
 
 const horaCorta = (iso?: string | null) => (iso && iso.length >= 16 ? iso.slice(11, 16) : '—');
 
+const ESTADO: Record<string, { texto: string; clase: string }> = {
+  REGISTRADO: { texto: 'Por planificar', clase: 'bg-gray-100 text-gray-600' },
+  PLANIFICADO: { texto: 'Planificado', clase: 'bg-blue-50 text-blue-700' },
+  EN_RUTA: { texto: 'En ruta', clase: 'bg-amber-50 text-amber-800' },
+  ENTREGADO: { texto: 'Entregado', clase: 'bg-green-50 text-green-700' },
+};
+
 export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
   pedidos,
   rutas: rutasProp,
@@ -25,6 +32,7 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
   const [rutasLocal, setRutasLocal] = useState<RutaApi[]>([]);
   const [busqueda, setBusqueda] = useState('');
   const [expandido, setExpandido] = useState<string | null>(null);
+  const [vista, setVista] = useState<'pendientes' | 'entregados' | 'todos'>('pendientes');
 
   useEffect(() => {
     if (rutasProp && rutasProp.length > 0) return;
@@ -47,6 +55,7 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
         horaSalida: string;
         horaLlegada: string;
         entregada: boolean;
+        cantidad: number;
       }>
     >();
 
@@ -60,6 +69,7 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
           horaSalida: horaCorta(r.fechaHoraGeneracion),
           horaLlegada: horaCorta(p.horaEstimadaLlegada),
           entregada: p.entregada,
+          cantidad: p.cantidadUnidades ?? 0,
         });
         mapa.set(p.codigoPedido, lista);
       });
@@ -68,14 +78,18 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
     return mapa;
   }, [rutas]);
 
+  const nPendientes = useMemo(() => pedidos.filter((p) => p.estado !== 'ENTREGADO').length, [pedidos]);
+
   const pedidosFiltrados = useMemo(() => {
-    let lista = [...pedidos];
+    let lista = pedidos.filter((p) =>
+      vista === 'todos' ? true : vista === 'entregados' ? p.estado === 'ENTREGADO' : p.estado !== 'ENTREGADO');
     if (busqueda.trim()) {
       const q = busqueda.trim().toLowerCase();
       lista = lista.filter((p) => p.codigo.toLowerCase().includes(q) || p.cliente.toLowerCase().includes(q));
     }
-    return lista;
-  }, [pedidos, busqueda]);
+    // Pendientes: el plazo más próximo primero
+    return lista.sort((a, b) => (a.plazoLimite ?? '').localeCompare(b.plazoLimite ?? ''));
+  }, [pedidos, busqueda, vista]);
 
   return (
     <div className="space-y-2.5 text-xs">
@@ -100,8 +114,29 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
         )}
       </div>
 
+      <div className="flex gap-1" role="tablist" aria-label="Filtrar envíos">
+        {([
+          ['pendientes', `Por entregar (${nPendientes})`],
+          ['entregados', `Entregados (${pedidos.length - nPendientes})`],
+          ['todos', `Todos (${pedidos.length})`],
+        ] as const).map(([v, texto]) => (
+          <button
+            key={v}
+            type="button"
+            role="tab"
+            aria-selected={vista === v}
+            onClick={() => setVista(v)}
+            className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+              vista === v ? 'border-brand-500 bg-brand-50 text-brand-700' : 'border-gray-200 bg-white text-gray-500 hover:border-gray-300'
+            }`}
+          >
+            {texto}
+          </button>
+        ))}
+      </div>
+
       <div className="flex justify-between items-center text-[11px] text-gray-500 px-0.5">
-        <span>{pedidosFiltrados.length} envíos para transportar</span>
+        <span>{pedidosFiltrados.length} {pedidosFiltrados.length === 1 ? 'envío' : 'envíos'}</span>
         <span className="font-semibold text-brand-600">Clic para resaltar en mapa</span>
       </div>
 
@@ -115,9 +150,15 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
             const estaExpandido = expandido === ped.codigo;
             const rutasAsignadas = asignacionesPorPedido.get(ped.codigo) ?? [];
 
-            // Generar identificadores de productos para este envío: PED-XXXX-P1, PED-XXXX-P2, etc.
+            // Identificadores de productos: PED-XXXX-P1, PED-XXXX-P2, etc.
             const cantProductos = Math.max(1, ped.cantidad || 1);
             const productosIds = Array.from({ length: cantProductos }, (_, i) => `${ped.codigo}-P${i + 1}`);
+            // Unidad que lleva cada producto: se reparten según cuántos lleva cada parada (envío dividido)
+            const unidadDeProducto: (string | undefined)[] = [];
+            rutasAsignadas.forEach((a) => {
+              for (let k = 0; k < a.cantidad; k++) unidadDeProducto.push(a.unidadCodigo);
+            });
+            const estado = ESTADO[ped.estado] ?? { texto: ped.estado, clase: 'bg-gray-100 text-gray-600' };
 
             return (
               <div
@@ -139,9 +180,7 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between">
                       <span className="font-bold text-ink-900">{ped.codigo}</span>
-                      <span className="text-[10px] text-gray-400 font-medium truncate max-w-[100px]" title={ped.cliente}>
-                        {ped.cliente}
-                      </span>
+                      <span className={`rounded-full px-1.5 py-px text-[10px] font-semibold ${estado.clase}`}>{estado.texto}</span>
                     </div>
 
                     <div className="flex items-center gap-2 text-[10px] text-gray-500 mt-0.5">
@@ -151,6 +190,12 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
                       </span>
                       <span>·</span>
                       <span className="font-semibold text-brand-600">{cantProductos} {cantProductos === 1 ? 'producto' : 'productos'}</span>
+                      {ped.estado !== 'ENTREGADO' && ped.plazoLimite && (
+                        <>
+                          <span>·</span>
+                          <span title="Plazo límite de entrega">Plazo {horaCorta(ped.plazoLimite)}</span>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -191,7 +236,8 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
                             <div className="flex items-center gap-1.5">
                               <Truck size={12} className="text-brand-500" />
                               <span className="font-bold text-ink-900">{asig.unidadCodigo}</span>
-                              <span className="text-[10px] text-gray-400">({asig.rutaCodigo})</span>
+                              <span className="text-[10px] text-gray-400">{asig.cantidad > 0 ? `${asig.cantidad} u` : asig.rutaCodigo}</span>
+                              {asig.entregada && <span className="text-[10px] font-semibold text-green-700">entregado</span>}
                             </div>
                             <div className="flex items-center gap-2 text-[10px] text-gray-600">
                               <span title="Hora de salida">Salida: {asig.horaSalida}</span>
@@ -211,22 +257,21 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
                       <div className="flex flex-wrap gap-1">
                         {productosIds.map((prodId, idx) => {
                           const esProdSel = selectedProductoId === prodId;
-                          // Asignar a la ruta correspondiente si hay varias
-                          const rutaAsociada = rutasAsignadas[idx % Math.max(1, rutasAsignadas.length)];
+                          const unidadAsociada = unidadDeProducto[idx] ?? rutasAsignadas[0]?.unidadCodigo;
                           return (
                             <button
                               key={prodId}
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onSelectProducto(ped.codigo, prodId, rutaAsociada?.unidadCodigo);
+                                onSelectProducto(ped.codigo, prodId, unidadAsociada);
                               }}
                               className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors ${
                                 esProdSel
                                   ? 'bg-brand-500 text-white border-brand-600 shadow-xs'
                                   : 'bg-white text-ink-700 border-gray-300 hover:border-brand-400 hover:bg-brand-50/50'
                               }`}
-                              title={`Clic para resaltar la ruta del producto ${prodId} en el mapa`}
+                              title={unidadAsociada ? `${prodId} va en ${unidadAsociada}: clic para resaltar su ruta` : `${prodId}: aún sin unidad asignada`}
                             >
                               <Box size={10} />
                               <span>{prodId}</span>

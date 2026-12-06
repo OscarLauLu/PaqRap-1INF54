@@ -45,6 +45,13 @@ export const ConfiguracionPage: React.FC<Props> = ({ onSimulacionIniciada }) => 
     setHoraInicio(`${dos(d.getHours())}:${dos(d.getMinutes())}`);
   };
 
+  // Reloj para el aviso de la operación día a día (se refresca cada 30 s)
+  const [ahora, setAhora] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setAhora(new Date()), 30000);
+    return () => clearInterval(t);
+  }, []);
+
   const resumenInicio =
     fechaInicio && horaInicio
       ? new Date(`${fechaInicio}T${horaInicio}:00`).toLocaleDateString('es-PE', {
@@ -104,7 +111,8 @@ export const ConfiguracionPage: React.FC<Props> = ({ onSimulacionIniciada }) => 
     setIniciando(true);
     setError(null);
 
-    if (!fechaInicio || !horaInicio) {
+    // La operación día a día corre en la fecha y hora actuales: solo las simulaciones piden inicio
+    if (escenario !== 'DIA_A_DIA' && (!fechaInicio || !horaInicio)) {
       setError('Ingresa la fecha y la hora de inicio.');
       setIniciando(false);
       return;
@@ -123,18 +131,13 @@ export const ConfiguracionPage: React.FC<Props> = ({ onSimulacionIniciada }) => 
         } catch (e) {
           console.warn('Aviso al actualizar semáforo:', e);
         }
-        try {
-          await simulacionApi.configurar({
-            ...FLOTA_POR_DEFECTO,
-            fechaHoraInicio: `${fechaInicio}T${horaInicio}:00`,
-          });
-        } catch (e) {
-          console.warn('Aviso al configurar operación:', e);
-        }
+        // No se configura ni se reinicia: la operación ya corre en el backend de operación desde que
+        // se enciende. Si estuviera detenida, el backend la inicia en la hora actual; si ya corre,
+        // entrar no la toca (antes se reiniciaba y se perdían los pedidos registrados).
         try {
           await simulacionApi.iniciarSimulacion('DIA_A_DIA');
         } catch (e) {
-          console.warn('La operación día a día ya estaba en ejecución:', e);
+          console.warn('No se pudo confirmar la operación día a día:', e);
         }
         onSimulacionIniciada(escenario);
       } catch (err: any) {
@@ -184,36 +187,6 @@ export const ConfiguracionPage: React.FC<Props> = ({ onSimulacionIniciada }) => 
 
   return (
     <main className="flex-1 p-4 md:p-5 space-y-3 [&>*]:p-4!">
-      {/* ===== Configura el inicio ===== */}
-      <Card icono={CalendarClock} titulo="Configura el inicio">
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start -mt-3">
-          <div>
-            <span className="block text-sm font-semibold text-ink-700 mb-1.5">
-              Fecha de inicio <span className="text-red-500">*</span>
-            </span>
-            <SelectorFecha value={fechaInicio} onChange={setFechaInicio} ariaLabel="Fecha de inicio" />
-          </div>
-
-          <div>
-            <span className="block text-sm font-semibold text-ink-700 mb-1.5">
-              Hora de inicio <span className="text-red-500">*</span>
-            </span>
-            <SelectorHora value={horaInicio} onChange={setHoraInicio} ariaLabel="Hora de inicio" />
-          </div>
-
-          <div className="flex items-center gap-3 rounded-md bg-brand-50 px-5 py-3 text-sm text-ink-500">
-            <Info className="w-5 h-5 text-brand-500 shrink-0" />
-            <div className="space-y-1">
-              <p>La simulación inicia desde la fecha y hora configuradas, se aplica a los tres escenarios.</p>
-              {resumenInicio && <p className="font-semibold text-ink-900 first-letter:uppercase">{resumenInicio}</p>}
-              <button type="button" onClick={usarAhora} className="text-brand-500 font-semibold hover:underline">
-                Usar fecha y hora actual
-              </button>
-            </div>
-          </div>
-        </div>
-      </Card>
-
       {/* ===== Selecciona el escenario ===== */}
       <Card icono={Layers} titulo="Selecciona el escenario">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4" role="radiogroup">
@@ -250,6 +223,47 @@ export const ConfiguracionPage: React.FC<Props> = ({ onSimulacionIniciada }) => 
           })}
         </div>
       </Card>
+
+      {/* ===== Configura el inicio: solo para las simulaciones (5D y colapso) ===== */}
+      {escenario !== 'DIA_A_DIA' ? (
+      <Card icono={CalendarClock} titulo="Configura el inicio">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start -mt-3">
+          <div>
+            <span className="block text-sm font-semibold text-ink-700 mb-1.5">
+              Fecha de inicio <span className="text-red-500">*</span>
+            </span>
+            <SelectorFecha value={fechaInicio} onChange={setFechaInicio} ariaLabel="Fecha de inicio" />
+          </div>
+
+          <div>
+            <span className="block text-sm font-semibold text-ink-700 mb-1.5">
+              Hora de inicio <span className="text-red-500">*</span>
+            </span>
+            <SelectorHora value={horaInicio} onChange={setHoraInicio} ariaLabel="Hora de inicio" />
+          </div>
+
+          <div className="flex items-center gap-3 rounded-md bg-brand-50 px-5 py-3 text-sm text-ink-500">
+            <Info className="w-5 h-5 text-brand-500 shrink-0" />
+            <div className="space-y-1">
+              <p>La simulación inicia desde la fecha y hora configuradas.</p>
+              {resumenInicio && <p className="font-semibold text-ink-900 first-letter:uppercase">{resumenInicio}</p>}
+              <button type="button" onClick={usarAhora} className="text-brand-500 font-semibold hover:underline">
+                Usar fecha y hora actual
+              </button>
+            </div>
+          </div>
+        </div>
+      </Card>
+      ) : (
+        <div className="flex items-center gap-3 rounded-xl border border-line-200 bg-white px-5 py-3 text-sm text-ink-500">
+          <Info className="w-5 h-5 text-brand-500 shrink-0" />
+          <p>
+            La operación día a día trabaja con la <span className="font-semibold text-ink-900">fecha y hora actuales</span>
+            {' '}({ahora.toLocaleDateString('es-PE')} {ahora.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}).
+            No necesitas configurar el inicio.
+          </p>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">{error}</div>
@@ -310,7 +324,7 @@ export const ConfiguracionPage: React.FC<Props> = ({ onSimulacionIniciada }) => 
           className="w-full flex items-center justify-center gap-2 rounded-xl bg-brand-500 hover:bg-brand-600 active:bg-brand-700 disabled:opacity-50 text-white font-bold px-6 py-2.5 text-base transition-colors"
         >
           {iniciando ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
-          Iniciar Simulación
+          {escenario === 'DIA_A_DIA' ? 'Ir a la operación' : 'Iniciar Simulación'}
         </button>
       </div>
 

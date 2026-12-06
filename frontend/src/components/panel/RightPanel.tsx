@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, AlertCircle, AlertTriangle, CheckCircle2, ClipboardList, Car as CarIcon, Siren, Wrench, Save, Loader2, Package } from 'lucide-react';
+import { ChevronDown, ChevronUp, AlertTriangle, CheckCircle2, ClipboardList, Car as CarIcon, Siren, Wrench, Save, Loader2, Package } from 'lucide-react';
 import { RelojSimuladoData, Almacen, UnidadTransporte, Pedido, MetricasSimulacion, ESTADO_PEDIDO_LABEL } from '../../types';
 import type { TipoAveria } from '../../types/registro';
 import { averiasApi } from '../../api/averiasApi';
@@ -10,6 +10,13 @@ import { FILTROS_VACIOS, alternarCapa, capaAlmacen, nivelSemaforoAlmacen, type C
 import { ListaUnidadesPanel } from './ListaUnidadesPanel';
 import { ListaAlmacenesPanel } from './ListaAlmacenesPanel';
 import { ListaEnviosPanel } from './ListaEnviosPanel';
+import type { RutaApi } from '../../api/rutasApi';
+import { EventosPanel } from './EventosPanel';
+import { HistorialAveriasPanel } from './HistorialAveriasPanel';
+import type { AveriaHistorial, EventoSistema, RefrigerioEnCurso } from '../../api/simulacionApi';
+import { requiereAtencion } from '../../hooks/useHistorialAverias';
+import { Coffee, History, Radio } from 'lucide-react';
+import { RefrigeriosPanel } from './RefrigeriosPanel';
 
 const TIPOS_AVERIA: { valor: TipoAveria; etiqueta: string }[] = [
   { valor: 'TIPO_1', etiqueta: 'Tipo 1 — 2 h en el lugar' },
@@ -37,6 +44,8 @@ interface RightPanelProps {
   onSelectPedido?: (codigo: string) => void;
   onSelectProducto?: (codigoPedido: string, productoId: string, unidadCodigo?: string) => void;
   rutas?: Array<{ unidadCodigo: string; codigosPedidos?: string[] }>;
+  /** Rutas completas del backend (paradas y cantidades) para la tarjeta de envíos */
+  rutasDetalle?: RutaApi[];
   filtros?: FiltrosPanel;
   onCambiarFiltros?: (filtros: FiltrosPanel) => void;
   /**
@@ -44,6 +53,12 @@ interface RightPanelProps {
    * 'simulacion' (por defecto): además muestra el detalle de vehículos y pedidos.
    */
   modo?: 'operacion' | 'simulacion';
+  /** Últimos 5 eventos del sistema, más reciente primero (cuadro "Eventos") */
+  eventos?: EventoSistema[];
+  /** Averías ocurridas con la holgura de su carga */
+  historialAverias?: AveriaHistorial[];
+  /** Conductores en refrigerio ahora */
+  refrigerios?: RefrigerioEnCurso[];
 }
 
 /** Tipos de vehículo que se pueden mostrar u ocultar en el mapa */
@@ -196,6 +211,15 @@ const campo = (obj: object, nombres: string[]): unknown => {
 
 const formatSoles = (valor: number) => `S/ ${valor.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+/** "quedan 2 h 10 min" en corto: "2 h 10 m"; negativo = vencido */
+const textoHolgura = (min?: number | null) => {
+  if (min === null || min === undefined) return null;
+  if (min < 0) return 'vencido';
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return h > 0 ? `${h} h ${m} m` : `${m} min`;
+};
+
 export const RightPanel: React.FC<RightPanelProps> = ({
   reloj,
   almacenes,
@@ -211,12 +235,16 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onSelectPedido = () => {},
   onSelectProducto = () => {},
   rutas = [],
+  rutasDetalle,
   filtros: filtrosProp,
   onCambiarFiltros,
+  eventos = [],
+  historialAverias = [],
+  refrigerios = [],
 }) => {
   // El detalle de cada vehículo, almacén y pedido se ve en el mapa: al hacer clic en su ícono se abre un popup.
   // Tarjetas abiertas (pueden ser varias). Al inicio solo "Mostrar en el mapa".
-  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set(['mapa']));
+  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set(['mapa', 'eventos', 'refrigerio']));
   const [filtrosLocal, setFiltrosLocal] = useState<FiltrosPanel>(FILTROS_VACIOS);
   const filtros = filtrosProp ?? filtrosLocal;
   const setFiltros = (f: FiltrosPanel) => (onCambiarFiltros ? onCambiarFiltros(f) : setFiltrosLocal(f));
@@ -292,6 +320,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     disp: list.filter(u => u.estadoOperativo === 'DISPONIBLE').length,
     ruta: list.filter(u => u.estadoOperativo === 'EN_RUTA').length,
     ave: list.filter(u => u.estadoOperativo === 'AVERIADA' || u.estadoOperativo === 'EN_MANTENIMIENTO').length,
+    refrigerio: list.filter(u => u.estadoOperativo === 'EN_REFRIGERIO').length,
     tot: list.length,
   });
 
@@ -311,9 +340,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   // Pedidos aún no entregados, por criticidad (lo más importante del caso: entregar dentro del plazo)
   const activos = pedidos.filter(p => p.estado !== 'ENTREGADO');
   const porCriticidad = (c: string) => activos.filter(p => p.criticidad === c).length;
+  // Primero los de menor holgura (los vencidos quedan arriba)
   const enRiesgo = activos
     .filter(p => p.criticidad === 'ROJO' || p.criticidad === 'AMBAR')
-    .sort((a, b) => (a.criticidad === b.criticidad ? 0 : a.criticidad === 'ROJO' ? -1 : 1));
+    .sort((a, b) => (a.holguraMin ?? Infinity) - (b.holguraMin ?? Infinity)
+      || (a.criticidad === b.criticidad ? 0 : a.criticidad === 'ROJO' ? -1 : 1));
 
   // Costo por tipo, km recorridos (costo ÷ S/ por km) y costo por entrega
   const costos = [
@@ -328,6 +359,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   // --- Datos para la franja de alertas y las insignias de las tarjetas ---
   const nCriticos = porCriticidad('ROJO');
   const nAveriadas = aCount.ave + mCount.ave + bCount.ave;
+  const nAveriasSinSocorro = historialAverias.filter(requiereAtencion).length;
   const nEnRutaUT = aCount.ruta + mCount.ruta + bCount.ruta;
   const nAlmCriticos = almacenes.filter((a) => nivelSemaforoAlmacen(a) === 'ROJO').length;
   const nAlmMedios = almacenes.filter((a) => nivelSemaforoAlmacen(a) === 'AMBAR').length;
@@ -430,6 +462,34 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* ===== Eventos: contadores y los 5 últimos eventos del sistema (antes "Incidencias") ===== */}
+      <Tarjeta
+        titulo="Eventos"
+        Icono={Radio}
+        id="tarjeta-eventos"
+        insignia={{ texto: String(metricas.bloqueosOcurridos + metricas.averiasOcurridas), tono: 'gris' }}
+        abierta={abiertas.has('eventos')}
+        onToggle={() => toggleSection('eventos')}
+      >
+        <EventosPanel
+          eventos={eventos}
+          bloqueosOcurridos={metricas.bloqueosOcurridos}
+          averiasOcurridas={metricas.averiasOcurridas}
+        />
+      </Tarjeta>
+
+      {/* ===== En refrigerio: conductores comiendo en el almacén y cuánto les queda ===== */}
+      <Tarjeta
+        titulo={`En refrigerio (${refrigerios.length})`}
+        Icono={Coffee}
+        id="tarjeta-refrigerio"
+        insignia={{ texto: refrigerios.length > 0 ? `${refrigerios.length} comiendo` : 'nadie', tono: 'gris' }}
+        abierta={abiertas.has('refrigerio')}
+        onToggle={() => toggleSection('refrigerio')}
+      >
+        <RefrigeriosPanel refrigerios={refrigerios} />
+      </Tarjeta>
 
       {/* ===== Mostrar en el mapa: encender o apagar cada tipo de vehículo y cada almacén ===== */}
       <Tarjeta
@@ -593,6 +653,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       </Tarjeta>
 
 
+      {/* ===== Historial de averías: holgura de la carga de cada unidad averiada ===== */}
+      <Tarjeta
+        titulo={`Historial de averías (${historialAverias.length})`}
+        Icono={History}
+        id="tarjeta-historial-averias"
+        insignia={nAveriasSinSocorro > 0
+          ? { texto: `${nAveriasSinSocorro} sin socorro`, tono: 'rojo' }
+          : undefined}
+        abierta={abiertas.has('historial-averias')}
+        onToggle={() => toggleSection('historial-averias')}
+      >
+        <HistorialAveriasPanel averias={historialAverias} />
+      </Tarjeta>
+
       {/* ===== Resumen de pedidos: avance, etapas y criticidad de lo que falta entregar ===== */}
       <Tarjeta titulo="Resumen de pedidos" Icono={ClipboardList} id="tarjeta-resumen" insignia={{ texto: `${pctCumplimiento.toFixed(0)} %`, tono: 'verde' }} abierta={abiertas.has('resumen')} onToggle={() => toggleSection('resumen')}>
         <div className="space-y-3">
@@ -650,11 +724,13 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   <span className="font-semibold text-(--color-ink-900) w-20 truncate">{p.codigo}</span>
                   <span className="text-(--color-ink-500) flex-1 truncate">{ESTADO_PEDIDO_LABEL[p.estado] ?? p.estado}</span>
                   {limite !== undefined && (
-                    <span className="text-[11px] text-(--color-ink-500) shrink-0">
-                      {new Date(String(limite)).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}
+                    <span className="text-[11px] text-(--color-ink-500) shrink-0" title="Plazo límite de entrega">
+                      {new Date(String(limite)).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
                     </span>
                   )}
-                  <span className="text-[11px] font-semibold shrink-0" style={{ color: c?.color }}>{c?.texto}</span>
+                  <span className="text-[11px] font-semibold shrink-0 w-16 text-right" style={{ color: c?.color }} title="Tiempo que queda hasta el plazo límite">
+                    {textoHolgura(p.holguraMin) ?? c?.texto}
+                  </span>
                 </div>
               );
             })}
@@ -671,6 +747,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 <th className="text-left py-1 font-semibold"></th>
                 <th className="py-1 font-semibold">Disponible</th>
                 <th className="py-1 font-semibold">En ruta</th>
+                <th className="py-1 font-semibold" title="Conductor en su hora de alimentación en el almacén: no se le asignan entregas">Refrig.</th>
                 <th className="py-1 font-semibold">Averiada</th>
                 <th className="py-1 font-bold text-(--color-ink-900)">Total</th>
               </tr>
@@ -685,7 +762,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   <td className="text-left py-1.5" title={etiqueta}>
                     <MiniVehiculo tipo={tipo} color={CAPAS_VEHICULO.find(v => v.tipo === tipo)?.color ?? '#64748B'} />
                   </td>
-                  <td>{c.disp}</td><td>{c.ruta}</td><td>{c.ave}</td><td className="font-bold text-(--color-ink-900)">{c.tot}</td>
+                  <td>{c.disp}</td><td>{c.ruta}</td><td className={c.refrigerio > 0 ? 'text-sky-700 font-semibold' : ''}>{c.refrigerio}</td><td>{c.ave}</td><td className="font-bold text-(--color-ink-900)">{c.tot}</td>
                 </tr>
               ))}
             </tbody>
@@ -728,6 +805,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       >
         <ListaEnviosPanel
           pedidos={pedidos}
+          rutas={rutasDetalle}
           selectedPedidoCodigo={selectedPedidoCodigo}
           selectedProductoId={selectedProductoId}
           onSelectEnvio={(cod) => onSelectPedido(cod)}
@@ -736,20 +814,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             if (uCod) onSelectUnidad(uCod);
           }}
         />
-      </Tarjeta>
-
-      {/* ===== Incidencias ===== */}
-      <Tarjeta titulo="Incidencias" Icono={AlertTriangle} id="tarjeta-incidencias" insignia={{ texto: String(metricas.bloqueosOcurridos + metricas.averiasOcurridas), tono: 'gris' }} abierta={abiertas.has('incidencias')} onToggle={() => toggleSection('incidencias')}>
-        <div className="space-y-3 text-sm text-(--color-ink-700)">
-          <div className="flex justify-between items-center bg-gray-50 p-2 rounded-lg">
-            <span className="flex items-center text-red-600 font-medium"><AlertCircle size={16} className="mr-2" /> Bloqueos ocurridos</span>
-            <span className="font-bold">{metricas.bloqueosOcurridos}</span>
-          </div>
-          <div className="flex justify-between items-center bg-gray-50 p-2 rounded-lg">
-            <span className="flex items-center text-(--color-ink-700) font-medium"><Wrench size={16} className="mr-2" /> Averías ocurridas</span>
-            <span className="font-bold">{metricas.averiasOcurridas}</span>
-          </div>
-        </div>
       </Tarjeta>
 
       {/* ===== Costo acumulado (en soles): total, reparto por tipo, km y costo por entrega ===== */}

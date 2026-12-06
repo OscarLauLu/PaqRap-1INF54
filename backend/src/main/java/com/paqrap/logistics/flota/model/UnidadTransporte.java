@@ -50,7 +50,9 @@ public class UnidadTransporte {
     private TipoVehiculo tipo;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false)
+    // varchar y no ENUM nativo de MySQL: así agregar un estado (p. ej. EN_REFRIGERIO) no rompe la tabla
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.VARCHAR)
+    @Column(nullable = false, length = 20)
     @Builder.Default
     private EstadoOperativo estadoOperativo = EstadoOperativo.DISPONIBLE;
 

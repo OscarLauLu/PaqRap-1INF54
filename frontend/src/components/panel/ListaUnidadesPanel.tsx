@@ -471,6 +471,11 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                       {u.estadoOperativo === 'AVERIADA' && (
                         <span className="text-[9px] font-bold text-red-600 bg-red-100 px-1 py-0.2 rounded">Averiada</span>
                       )}
+                      {u.estadoOperativo === 'EN_REFRIGERIO' && (
+                        <span className="text-[9px] font-bold text-sky-700 bg-sky-100 px-1 py-0.2 rounded" title="Conductor en su hora de alimentación: no se le asignan entregas">
+                          Refrigerio
+                        </span>
+                      )}
                       {/* Hora de salida y llegada a destino inmediato (Sí4) */}
                       <div className="ml-auto flex items-center gap-1.5 text-[10px] text-gray-500 font-medium">
                         {salidaMs !== undefined && (

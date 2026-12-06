@@ -4,6 +4,7 @@ import com.paqrap.logistics.almacen.model.Almacen;
 import com.paqrap.logistics.almacen.model.AlmacenCentral;
 import com.paqrap.logistics.almacen.repository.AlmacenRepository;
 import com.paqrap.logistics.flota.model.Averia;
+import com.paqrap.logistics.flota.model.ControlRefrigerios;
 import com.paqrap.logistics.flota.model.EstadoOperativo;
 import com.paqrap.logistics.flota.model.UnidadTransporte;
 import com.paqrap.logistics.flota.repository.UnidadTransporteRepository;
@@ -64,6 +65,27 @@ public class Planificador {
         this.planMantenimiento = planMantenimiento;
     }
 
+    /** Opcionales: para adjuntar los tramos de rescate y para eliminar paradas en un intercambio. */
+    private com.paqrap.logistics.planificacion.service.RegistroRescates registroRescates;
+    private jakarta.persistence.EntityManager em;
+    /** Desvíos de unidades en ruta hechos en el último ciclo (el motor registra su costo y los avisa). */
+    private volatile List<DesvioRutas.Desvio> ultimosDesvios = List.of();
+
+    @Autowired(required = false)
+    public void setRegistroRescates(com.paqrap.logistics.planificacion.service.RegistroRescates registroRescates) {
+        this.registroRescates = registroRescates;
+    }
+
+    @jakarta.persistence.PersistenceContext
+    public void setEntityManager(jakarta.persistence.EntityManager em) {
+        this.em = em;
+    }
+
+    /** Desvíos de unidades en ruta del último ciclo de planificación. */
+    public List<DesvioRutas.Desvio> getUltimosDesvios() {
+        return ultimosDesvios;
+    }
+
     public Planificador(@Qualifier("algoritmoACO") AlgoritmoRuteo algoritmoRuteo,
                         RedVial redVial,
                         PedidoRepository pedidoRepository,
@@ -87,11 +109,20 @@ public class Planificador {
      * 5. Confirma y persiste las rutas factibles generadas.
      */
     public List<Ruta> ejecutarCicloPlanificacion(LocalDateTime instante) {
+        return ejecutarCicloPlanificacion(instante, null);
+    }
+
+    /**
+     * @param refrigerios refrigerio de cada conductor (RF-44); las unidades que están comiendo también se
+     *                    planifican, pero salen recién al terminar (null = sin refrigerio)
+     */
+    public List<Ruta> ejecutarCicloPlanificacion(LocalDateTime instante, ControlRefrigerios refrigerios) {
         if (instante == null) {
             instante = LocalDateTime.now();
         }
         log.info("Iniciando ciclo de planificación de rutas al instante {} usando {}", instante, algoritmoRuteo.obtenerNombre());
 
+        ultimosDesvios = List.of();
         List<Pedido> pedidosPendientes = pedidoRepository.findByEstado(EstadoPedido.REGISTRADO);
         if (pedidosPendientes.isEmpty()) {
             log.info("No existen pedidos pendientes de planificación.");
@@ -101,15 +132,22 @@ public class Planificador {
         // Ordenar pedidos de menor a mayor holgura (RF-04) según el instante simulado
         List<Pedido> pedidosOrdenados = ordenarPorHolgura(pedidosPendientes, instante);
 
+        // Pedidos urgentes: antes de sacar una unidad nueva, se aprovecha una que ya va en ruta y pasa cerca
+        List<DesvioRutas.Desvio> desvios = new ArrayList<>();
+        pedidosOrdenados = desviarUrgentes(pedidosOrdenados, instante, refrigerios, desvios);
+
         // Obtener flota disponible
-        List<UnidadTransporte> flotaDisponible = unidadRepository.findByDadaDeBajaFalseAndEstadoOperativo(EstadoOperativo.DISPONIBLE);
+        List<UnidadTransporte> flotaDisponible = new ArrayList<>(unidadRepository.findByDadaDeBajaFalseAndEstadoOperativo(EstadoOperativo.DISPONIBLE));
+        if (refrigerios != null) {
+            flotaDisponible.addAll(unidadRepository.findByDadaDeBajaFalseAndEstadoOperativo(EstadoOperativo.EN_REFRIGERIO));
+        }
+        List<Ruta> rutasGeneradas = new ArrayList<>();
         if (flotaDisponible.isEmpty()) {
             log.warn("No hay unidades de transporte disponibles para planificar rutas.");
-            return new ArrayList<>();
+        } else if (!pedidosOrdenados.isEmpty()) {
+            // Construir solución usando el algoritmo configurado, sin unidades en mantenimiento (FAQ 19)
+            rutasGeneradas = construirSolucionRespetandoMantenimiento(pedidosOrdenados, flotaDisponible, instante, refrigerios);
         }
-
-        // Construir solución usando el algoritmo configurado, sin unidades en mantenimiento (FAQ 19)
-        List<Ruta> rutasGeneradas = construirSolucionRespetandoMantenimiento(pedidosOrdenados, flotaDisponible, instante);
 
         List<Ruta> rutasConfirmadas = new ArrayList<>();
         for (Ruta ruta : rutasGeneradas) {
@@ -142,8 +180,9 @@ public class Planificador {
                     }
                 }
 
-                // Cambiar estado de la unidad a EN_RUTA
-                if (ruta.getUnidadTransporte() != null) {
+                // Cambiar estado de la unidad a EN_RUTA (si está comiendo, pasa a EN_RUTA al terminar)
+                if (ruta.getUnidadTransporte() != null
+                        && ruta.getUnidadTransporte().getEstadoOperativo() != EstadoOperativo.EN_REFRIGERIO) {
                     ruta.getUnidadTransporte().cambiarEstado(EstadoOperativo.EN_RUTA);
                     unidadRepository.save(ruta.getUnidadTransporte());
                 }
@@ -155,8 +194,108 @@ public class Planificador {
             }
         }
 
-        log.info("Ciclo de planificación completado: {} rutas confirmadas.", rutasConfirmadas.size());
+        // Los que la flota libre no pudo atender: se intenta incorporarlos a unidades en ruta (insertando o
+        // cediendo el lugar de un pedido con más plazo)
+        List<Pedido> sinAtender = pedidosOrdenados.stream()
+                .filter(p -> p.getEstado() == EstadoPedido.REGISTRADO).collect(Collectors.toList());
+        if (!sinAtender.isEmpty()) {
+            desviarSinAtender(sinAtender, instante, refrigerios, desvios);
+        }
+        ultimosDesvios = List.copyOf(desvios);
+
+        log.info("Ciclo de planificación completado: {} rutas confirmadas, {} desvíos de unidades en ruta.",
+                rutasConfirmadas.size(), desvios.size());
         return rutasConfirmadas;
+    }
+
+    /** Holgura (h) por debajo de la cual un pedido se considera urgente para desviar una unidad en ruta. */
+    private static final double URGENTE_HOLGURA_H = 12.0;
+    /** Km extra máximos que se aceptan agregar a una ruta en curso para un pedido urgente (si no, sale una unidad nueva). */
+    private static final double KM_EXTRA_MAX_URGENTE = 12.0;
+
+    /** Rutas que cada unidad lleva en curso y que admiten cambios. */
+    private List<Ruta> rutasEnCurso() {
+        List<Ruta> todas = rutaRepository.findAll();
+        if (registroRescates != null) registroRescates.adjuntar(todas);
+        return new ArrayList<>(Ruta.rutaEnCursoPorUnidad(todas).values().stream()
+                .filter(DesvioRutas::admiteDesvio).collect(Collectors.toList()));
+    }
+
+    private java.util.function.Function<Ruta, LocalDateTime> limiteRetorno(ControlRefrigerios refrigerios) {
+        if (refrigerios == null) return null;
+        return r -> {
+            LocalDateTime salida = r.getFechaHoraGeneracion();
+            if (salida == null) return null;
+            return com.paqrap.logistics.flota.model.VentanaRefrigerio.limiteRetorno(salida,
+                    refrigerios.comioEnTurno(r.getUnidadTransporte().getCodigo(), salida));
+        };
+    }
+
+    /** Pedidos urgentes que entran a una unidad en ruta sin sobrecostos grandes; devuelve los que quedan por planificar. */
+    private List<Pedido> desviarUrgentes(List<Pedido> ordenados, LocalDateTime instante, ControlRefrigerios refrigerios,
+                                         List<DesvioRutas.Desvio> desvios) {
+        List<Pedido> urgentes = ordenados.stream()
+                .filter(p -> p.calcularHolgura(instante).toMinutes() / 60.0 <= URGENTE_HOLGURA_H)
+                .collect(Collectors.toList());
+        if (urgentes.isEmpty()) return ordenados;
+        List<Ruta> rutas = rutasEnCurso();
+        if (rutas.isEmpty()) return ordenados;
+        List<Pedido> restantes = new ArrayList<>(ordenados);
+        for (Pedido p : urgentes) {
+            if (aplicarDesvio(p, rutas, instante, refrigerios, KM_EXTRA_MAX_URGENTE, false, desvios)) restantes.remove(p);
+        }
+        return restantes;
+    }
+
+    private void desviarSinAtender(List<Pedido> sinAtender, LocalDateTime instante, ControlRefrigerios refrigerios,
+                                   List<DesvioRutas.Desvio> desvios) {
+        List<Ruta> rutas = rutasEnCurso();
+        log.info("Desvío: {} pedidos sin atender, {} rutas en curso admiten cambios", sinAtender.size(), rutas.size());
+        if (rutas.isEmpty()) return;
+        for (Pedido p : sinAtender) {
+            aplicarDesvio(p, rutas, instante, refrigerios, Double.MAX_VALUE, em != null, desvios);
+        }
+    }
+
+    private boolean aplicarDesvio(Pedido p, List<Ruta> rutas, LocalDateTime instante, ControlRefrigerios refrigerios,
+                                  double kmExtraMax, boolean permitirIntercambio, List<DesvioRutas.Desvio> desvios) {
+        java.util.function.Function<Ruta, LocalDateTime> limite = limiteRetorno(refrigerios);
+        DesvioRutas.Desvio d = DesvioRutas.mejorDesvio(p, rutas, redVial, instante, kmExtraMax, permitirIntercambio, limite);
+        if (d == null) return false;
+        Almacen origen = d.ruta().getAlmacenOrigen();
+        int cant = p.getCantidadUnidades();
+        int libera = d.cedido() != null ? d.cedido().getCantidadUnidades() : 0;
+        if (origen != null && cant > libera && !origen.tieneStockSuficiente(cant - libera)) return false;
+
+        com.paqrap.logistics.planificacion.model.ParadaRuta quitada = DesvioRutas.aplicar(d, redVial, instante, limite);
+        if (origen != null && origen.getStockActual() != null) {
+            // El pedido que cede devuelve sus unidades al almacén; el nuevo se descuenta
+            if (libera > 0 && origen instanceof com.paqrap.logistics.almacen.model.AlmacenIntermedio ai) {
+                ai.setStockActual(Math.min(ai.getCapacidadMaxima(), ai.getStockActual() + libera));
+            }
+            if (cant > 0) origen.descontarStock(cant, d.ruta().getCodigo());
+        }
+        if (d.cedido() != null) {
+            if (quitada != null && em != null) {
+                em.remove(quitada);
+                em.flush();
+            }
+            Pedido c = d.cedido();
+            c.setEstado(EstadoPedido.REGISTRADO);
+            c.setRutaAsignadaId(null);
+            c.setUnidadAsignadaId(null);
+            pedidoRepository.save(c);
+        }
+        p.setEstado(EstadoPedido.PLANIFICADO);
+        p.setRutaAsignadaId(d.ruta().getId());
+        p.setUnidadAsignadaId(d.ruta().getUnidadTransporte().getCodigo());
+        pedidoRepository.save(p);
+        rutaRepository.save(d.ruta());
+        desvios.add(d);
+        log.info("Desvío: pedido {} entra en la ruta {} de la unidad {} (+{} km){}", p.getCodigo(), d.ruta().getCodigo(),
+                d.ruta().getUnidadTransporte().getCodigo(), d.kmExtra(),
+                d.cedido() != null ? ", cede su lugar " + d.cedido().getCodigo() : "");
+        return true;
     }
 
     /**
@@ -172,21 +311,33 @@ public class Planificador {
     public List<Ruta> construirSolucionRespetandoMantenimiento(List<Pedido> pedidosOrdenados,
                                                                List<UnidadTransporte> flota,
                                                                LocalDateTime instante) {
+        return construirSolucionRespetandoMantenimiento(pedidosOrdenados, flota, instante, null);
+    }
+
+    /**
+     * Con {@code refrigerios} el algoritmo ya fecha sus rutas desde {@code instante} y respeta el refrigerio
+     * de cada conductor; sin él se comporta como antes.
+     */
+    public List<Ruta> construirSolucionRespetandoMantenimiento(List<Pedido> pedidosOrdenados,
+                                                               List<UnidadTransporte> flota,
+                                                               LocalDateTime instante,
+                                                               ControlRefrigerios refrigerios) {
         if (planMantenimiento == null || instante == null) {
-            List<Ruta> directas = algoritmoRuteo.construirSolucion(pedidosOrdenados, flota, redVial);
+            List<Ruta> directas = resolver(pedidosOrdenados, flota, instante, refrigerios);
             alinearConInstante(directas, inicioDeSolucion(directas), instante);
             return directas;
         }
         List<UnidadTransporte> candidatos = flota.stream()
                 .filter(u -> !planMantenimiento.estaEnMantenimiento(u.getCodigo(), instante))
                 .collect(Collectors.toList());
-        List<Ruta> rutas = algoritmoRuteo.construirSolucion(pedidosOrdenados, candidatos, redVial);
+        List<Ruta> rutas = resolver(pedidosOrdenados, candidatos, instante, refrigerios);
 
         List<Ruta> validas = new ArrayList<>();
         List<Pedido> sinAsignar = new ArrayList<>();
         Set<String> usadas = new HashSet<>();
         Set<String> excluidas = new HashSet<>();
-        LocalDateTime base = inicioDeSolucion(rutas);
+        // Con refrigerios las rutas ya vienen fechadas desde el instante (la primera puede salir después)
+        LocalDateTime base = refrigerios != null ? instante : inicioDeSolucion(rutas);
         for (Ruta r : rutas) {
             String codigo = r.getUnidadTransporte() != null ? r.getUnidadTransporte().getCodigo() : null;
             if (cruzaMantenimiento(r, base, instante)) {
@@ -209,8 +360,8 @@ public class Planificador {
                 .filter(u -> !usadas.contains(u.getCodigo()) && !excluidas.contains(u.getCodigo()))
                 .collect(Collectors.toList());
         if (!restantes.isEmpty()) {
-            List<Ruta> reintento = algoritmoRuteo.construirSolucion(ordenarPorHolgura(sinAsignar, instante), restantes, redVial);
-            LocalDateTime baseReintento = inicioDeSolucion(reintento);
+            List<Ruta> reintento = resolver(ordenarPorHolgura(sinAsignar, instante), restantes, instante, refrigerios);
+            LocalDateTime baseReintento = refrigerios != null ? instante : inicioDeSolucion(reintento);
             List<Ruta> reintentoValidas = reintento.stream()
                     .filter(r -> !cruzaMantenimiento(r, baseReintento, instante))
                     .collect(Collectors.toList());
@@ -218,6 +369,13 @@ public class Planificador {
             validas.addAll(reintentoValidas);
         }
         return validas;
+    }
+
+    private List<Ruta> resolver(List<Pedido> pedidos, List<UnidadTransporte> flota, LocalDateTime instante,
+                                ControlRefrigerios refrigerios) {
+        return refrigerios != null
+                ? algoritmoRuteo.construirSolucion(pedidos, flota, redVial, instante, refrigerios)
+                : algoritmoRuteo.construirSolucion(pedidos, flota, redVial);
     }
 
     /**

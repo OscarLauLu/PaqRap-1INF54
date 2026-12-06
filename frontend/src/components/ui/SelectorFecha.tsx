@@ -15,6 +15,9 @@ const MESES = [
 ];
 const DIAS_SEMANA = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
 
+/** Alto ideal del panel (19 rem) y margen contra los bordes de la ventana */
+const ALTO_PANEL = 304;
+const MARGEN = 8;
 const dos = (n: number) => String(n).padStart(2, '0');
 const aIso = (anio: number, mes: number, dia: number) => `${anio}-${dos(mes)}-${dos(dia)}`;
 
@@ -46,7 +49,7 @@ export const SelectorFecha: React.FC<Props> = ({ value, onChange, ariaLabel = 'F
   const [texto, setTexto] = useState(formatear(value));
   const [borrador, setBorrador] = useState(value);
   const [vista, setVista] = useState({ anio: hoy.getFullYear(), mes: hoy.getMonth() });
-  const [pos, setPos] = useState({ top: 0, left: 0, width: 0 });
+  const [pos, setPos] = useState({ top: 0, left: 0, width: 0, alto: ALTO_PANEL });
   const cajaRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -90,7 +93,19 @@ export const SelectorFecha: React.FC<Props> = ({ value, onChange, ariaLabel = 'F
     setBorrador(value);
     escritoRef.current = false;
     const r = cajaRef.current?.getBoundingClientRect();
-    if (r) setPos({ top: r.bottom + 8, left: r.left, width: r.width });
+    if (r) {
+      // Igual que el selector de hora: se abre hacia donde haya más espacio y se ajusta al alto disponible
+      const abajo = window.innerHeight - r.bottom - MARGEN * 2;
+      const arriba = r.top - MARGEN * 2;
+      const haciaAbajo = arriba < ALTO_PANEL && abajo > arriba;
+      const alto = Math.max(160, Math.min(ALTO_PANEL, haciaAbajo ? abajo : arriba));
+      setPos({
+        top: haciaAbajo ? r.bottom + MARGEN : r.top - MARGEN - alto,
+        left: r.left,
+        width: r.width,
+        alto,
+      });
+    }
     setAbierto(true);
   };
 
@@ -207,8 +222,8 @@ export const SelectorFecha: React.FC<Props> = ({ value, onChange, ariaLabel = 'F
             ref={panelRef}
             role="dialog"
             aria-label="Calendario"
-            style={{ position: 'fixed', top: pos.top, left: pos.left, width: pos.width }}
-            className="z-50 flex h-[19rem] flex-col rounded-xl border border-gray-200 bg-white p-2.5 shadow-xl"
+            style={{ position: 'fixed', top: pos.top, left: pos.left, width: pos.width, height: pos.alto }}
+            className="z-50 flex flex-col overflow-hidden rounded-xl border border-gray-200 bg-white p-2.5 shadow-xl"
           >
             <div className="flex items-center gap-1.5 mb-1.5">
               <button

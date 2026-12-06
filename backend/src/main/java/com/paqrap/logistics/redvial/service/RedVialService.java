@@ -7,6 +7,7 @@ import com.paqrap.logistics.redvial.model.RedVial;
 import com.paqrap.logistics.redvial.model.Tramo;
 import com.paqrap.logistics.redvial.repository.BloqueoRepository;
 import com.paqrap.logistics.simulacion.model.CargadorArchivos;
+import com.paqrap.logistics.simulacion.model.MotorSimulacion;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -24,6 +25,7 @@ public class RedVialService {
     private final RedVial redVial;
     private final BloqueoRepository bloqueoRepository;
     private final CargadorArchivos cargadorArchivos;
+    private final MotorSimulacion motorSimulacion;
 
     public Nodo obtenerNodo(int x, int y) {
         if (x < 0 || x > 70 || y < 0 || y > 50) {
@@ -81,6 +83,9 @@ public class RedVialService {
     @Transactional
     public List<Bloqueo> cargarArchivoBloqueos(String rutaArchivo) {
         List<Bloqueo> cargados = cargadorArchivos.cargarBloqueos(rutaArchivo);
+        if (motorSimulacion.esModoOperacion()) {
+            return programarEnOperacion(cargados, rutaArchivo);
+        }
         for (Bloqueo b : cargados) {
             if (b.estaVigente(LocalDateTime.now())) {
                 b.activar();
@@ -107,6 +112,14 @@ public class RedVialService {
                 .activo(false)
                 .build();
 
+        if (motorSimulacion.esModoOperacion()) {
+            List<Bloqueo> programado = programarEnOperacion(List.of(bloqueo), "MANUAL");
+            if (programado.isEmpty()) {
+                throw new com.paqrap.logistics.common.exception.BusinessException(
+                        "El bloqueo ya terminó (" + bloqueo.getFechaHoraFin() + "): no afecta a la operación.");
+            }
+            return programado.get(0);
+        }
         bloqueoRepository.save(bloqueo);
         if (bloqueo.estaVigente(LocalDateTime.now())) {
             bloqueo.activar();
@@ -115,5 +128,23 @@ public class RedVialService {
         }
         log.info("Bloqueo manual registrado: {}", bloqueo.getCodigo());
         return bloqueo;
+    }
+
+    /**
+     * Operación diaria: los bloqueos que ya terminaron se omiten (no afectan a la operación ni deben verse en
+     * el mapa). Los demás se guardan inactivos y el motor los activa a su hora de inicio (replanificando las
+     * rutas que los cruzan) y los desactiva al terminar; el ruteo respeta su ventana desde ya.
+     */
+    private List<Bloqueo> programarEnOperacion(List<Bloqueo> cargados, String origen) {
+        LocalDateTime ahora = motorSimulacion.instanteOperacion();
+        List<Bloqueo> vigentes = cargados.stream()
+                .filter(b -> b.getFechaHoraFin() != null && b.getFechaHoraFin().isAfter(ahora))
+                .peek(Bloqueo::desactivar)
+                .toList();
+        List<Bloqueo> guardados = bloqueoRepository.saveAll(vigentes);
+        motorSimulacion.programarBloqueos(guardados);
+        log.info("Operación diaria: {} bloqueos programados desde {} ({} omitidos porque ya terminaron)",
+                guardados.size(), origen, cargados.size() - vigentes.size());
+        return guardados;
     }
 }

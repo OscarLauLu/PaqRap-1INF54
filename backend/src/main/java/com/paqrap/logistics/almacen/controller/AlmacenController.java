@@ -1,5 +1,10 @@
 package com.paqrap.logistics.almacen.controller;
 
+import com.paqrap.logistics.simulacion.model.EstadoEjecucion;
+import com.paqrap.logistics.simulacion.model.SimulacionSession;
+import com.paqrap.logistics.simulacion.service.SimulacionSessionManager;
+import org.springframework.web.bind.annotation.RequestHeader;
+
 import com.paqrap.logistics.almacen.dto.AlmacenDTO;
 import com.paqrap.logistics.almacen.dto.MovimientoInventarioDTO;
 import com.paqrap.logistics.almacen.service.AlmacenService;
@@ -25,11 +30,33 @@ import java.util.List;
 public class AlmacenController {
 
     private final AlmacenService almacenService;
+    private final SimulacionSessionManager sessionManager;
+    private final com.paqrap.logistics.simulacion.model.MotorSimulacion motor;
 
     @GetMapping
     @Operation(summary = "Listar almacenes con porcentaje de ocupación y alertas (RF-17, RF-18, RF-24, RF-25)")
-    public ResponseEntity<List<AlmacenDTO>> listarAlmacenes() {
-        return ResponseEntity.ok(almacenService.listarAlmacenes());
+    public ResponseEntity<List<AlmacenDTO>> listarAlmacenes(
+            @RequestHeader(value = "X-Simulation-Session-Id", required = false) String sessionId) {
+        // En una simulación (5D o colapso) el stock vive en la sesión del operario: baja con sus rutas
+        SimulacionSession sesion = sessionManager.obtenerSesion(sessionId);
+        if (sesion != null && sesion.getEstado() != EstadoEjecucion.CONFIGURADA && !sesion.getAlmacenesSesion().isEmpty()) {
+            return ResponseEntity.ok(sesion.obtenerAlmacenesDTO());
+        }
+        // Operación: el planificador descuenta al confirmar la ruta; se muestra el stock físico, que baja
+        // cuando el vehículo sale del almacén
+        List<AlmacenDTO> lista = almacenService.listarAlmacenes();
+        java.util.Map<String, Integer> pendientes = motor.getReservasSalida().pendientes(motor.getReloj().getInstanteActual());
+        for (AlmacenDTO a : lista) {
+            Integer extra = pendientes.get(a.getCodigo());
+            if (extra == null || a.getStockActual() == null) continue;
+            int stock = a.getStockActual() + extra;
+            if (a.getCapacidadMaxima() != null && a.getCapacidadMaxima() > 0) {
+                stock = Math.min(stock, a.getCapacidadMaxima());
+                a.setPorcentajeOcupacion(Math.round(stock * 1000.0 / a.getCapacidadMaxima()) / 10.0);
+            }
+            a.setStockActual(stock);
+        }
+        return ResponseEntity.ok(lista);
     }
 
     @GetMapping("/{id}")

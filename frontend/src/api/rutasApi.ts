@@ -7,6 +7,8 @@ export interface ParadaRutaApi {
   orden: number;
   pedidoId: number;
   codigoPedido: string;
+  /** Productos de ese pedido que lleva esta parada (un pedido puede repartirse en varias unidades) */
+  cantidadUnidades?: number;
   destino: Ubicacion;
   horaEstimadaLlegada: string;
   /** Acondicionamiento en el cliente (1 h por entrega, FAQ 14) */
