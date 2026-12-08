@@ -3,6 +3,7 @@ import { Almacen, BloqueoVial, Pedido, Ubicacion, UnidadTransporte } from '../..
 import { Expand, Gauge, Info, Maximize2, Minus, PackagePlus, Plus, Shrink, X } from 'lucide-react';
 import { usePersistente } from '../../hooks/usePersistente';
 import { LeyendaMapa } from './LeyendaMapa';
+import { AnclaBorde, esAnclaje, haciaDentro, type Anclaje } from './AnclaBorde';
 import { Bodega, PinPedido, VehiculoRealista } from './IconosMapa';
 import { pasaFiltroAlmacen, pasaFiltroUnidad, nivelSemaforoAlmacen, nivelSemaforoUT, type FiltrosPanel } from '../../hooks/filtros';
 import { parsearFechaLocal } from '../../utils/fechaLocal';
@@ -288,6 +289,11 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
   const [showLeyenda, setShowLeyenda] = useState(false);
   // Ocupación global: oculta por defecto para no tapar los pedidos de la esquina; el operador la abre con su botón
   const [showOcupacion, setShowOcupacion] = usePersistente<boolean>('paqrap.mapa.ocupacion', false, (v) => typeof v === 'boolean');
+  // Sitio de cada control flotante: se arrastran por los bordes del mapa y se recuerda dónde quedaron
+  const [anclaOcupacion, setAnclaOcupacion] = usePersistente<Anclaje>('paqrap.mapa.ancla.ocupacion', { borde: 'arriba', pos: 0 }, esAnclaje);
+  const [anclaPedido, setAnclaPedido] = usePersistente<Anclaje>('paqrap.mapa.ancla.pedido', { borde: 'arriba', pos: 0.1 }, esAnclaje);
+  const [anclaZoom, setAnclaZoom] = usePersistente<Anclaje>('paqrap.mapa.ancla.zoom', { borde: 'derecha', pos: 0.05 }, esAnclaje);
+  const [anclaLeyenda, setAnclaLeyenda] = usePersistente<Anclaje>('paqrap.mapa.ancla.leyenda', { borde: 'abajo', pos: 1 }, esAnclaje);
   // Pantalla completa del mapa (API Fullscreen del navegador sobre el contenedor: conserva popups y leyenda)
   const [pantallaCompleta, setPantallaCompleta] = useState(false);
 
@@ -1582,14 +1588,15 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
       {/* Indicadores globales de ocupación (G01–G04): botón pequeño en la esquina superior izquierda;
           el cuadro se muestra o se esconde con él para no tapar los pedidos */}
       {ocupacionGlobal && (
-        <>
+        <AnclaBorde anclaje={anclaOcupacion} onMover={setAnclaOcupacion} className={showOcupacion ? 'z-20' : ''}>
+          {() => (<>
           <button
             type="button"
             onClick={() => setShowOcupacion(!showOcupacion)}
             title={showOcupacion ? 'Ocultar ocupación global' : 'Ver ocupación global (flota y almacenes)'}
             aria-label="Ocupación global"
             aria-expanded={showOcupacion}
-            className={`absolute top-3 left-3 z-10 flex items-center justify-center w-8 h-8 rounded-lg border shadow-sm transition-colors ${
+            className={`flex items-center justify-center w-8 h-8 rounded-lg border shadow-sm transition-colors ${
               showOcupacion
                 ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
                 : 'bg-white/90 hover:bg-white text-gray-700 border-gray-300'
@@ -1598,7 +1605,7 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
             <Gauge className="w-4 h-4" />
           </button>
           {showOcupacion && (
-            <div className="absolute top-13 left-3 z-10 w-48 rounded-lg border border-gray-200 bg-white/60 backdrop-blur-sm shadow-sm px-3 py-2 select-none">
+            <div className={`absolute ${haciaDentro(anclaOcupacion)} w-48 rounded-lg border border-gray-200 bg-white/60 backdrop-blur-sm shadow-sm px-3 py-2`}>
               <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 mb-1.5">Ocupación global</div>
               {([
                 ['Flota', ocupacionGlobal.flota],
@@ -1618,17 +1625,20 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
               ))}
             </div>
           )}
-        </>
+          </>)}
+        </AnclaBorde>
       )}
 
       {/* Acceso rápido en Operación día a día para abrir la pestaña de agregación de pedidos */}
       {onAbrirAgregarPedido && (
+        <AnclaBorde anclaje={anclaPedido} onMover={setAnclaPedido}>
+          {() => (
         <button
           type="button"
           onClick={onAbrirAgregarPedido}
           title="Abrir formulario para agregar un nuevo pedido"
           aria-expanded={agregarPedidoAbierto}
-          className={`absolute top-3 ${ocupacionGlobal ? 'left-13' : 'left-3'} z-10 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
+          className={`inline-flex whitespace-nowrap items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
             agregarPedidoAbierto
               ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
               : 'bg-white/95 hover:bg-white text-(--color-brand-600) border-(--color-brand-500)/40'
@@ -1637,6 +1647,8 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
           <PackagePlus className="w-3.5 h-3.5" />
           Agregar pedido
         </button>
+          )}
+        </AnclaBorde>
       )}
 
       {/* Aviso flotante cuando el operador está eligiendo la coordenada de un pedido en el mapa */}
@@ -1656,40 +1668,50 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
         </div>
       )}
 
-      {/* Rosa de los vientos (Norte), a la derecha para que siga visible al abrir el panel */}
-      <div className="absolute top-3 right-4 flex flex-col items-center select-none pointer-events-none opacity-80">
-        <span className="text-xs font-black text-gray-800 leading-none mb-0.5">N</span>
-        <svg className="w-3 h-5 fill-gray-800" viewBox="0 0 24 36"><polygon points="12,0 20,20 12,14 4,20" /></svg>
-      </div>
+      {/* Norte y controles de zoom (acercar, alejar, vista inicial, pantalla completa): en columna si están a un
+          costado y en fila si están arriba o abajo */}
+      <AnclaBorde anclaje={anclaZoom} onMover={setAnclaZoom}>
+        {(borde) => {
+          const enFila = borde === 'arriba' || borde === 'abajo';
+          const separador = enFila ? 'border-l border-gray-200' : 'border-t border-gray-200';
+          const boton = `p-1.5 hover:bg-white text-gray-700 ${separador}`;
+          return (
+            <div className={`flex ${enFila ? 'flex-row' : 'flex-col'} items-center rounded-lg border border-gray-300 bg-white/90 shadow-sm overflow-hidden`}>
+              <div className="flex flex-col items-center px-2 py-1 opacity-80" title="Norte (arrastra para mover)">
+                <span className="text-[10px] font-black text-gray-800 leading-none">N</span>
+                <svg className="w-2.5 h-3.5 fill-gray-800" viewBox="0 0 24 36"><polygon points="12,0 20,20 12,14 4,20" /></svg>
+              </div>
+              <button type="button" onClick={() => zoomAnimado(vista.zoom * 1.5)} title="Acercar" className={boton}>
+                <Plus className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={() => zoomAnimado(vista.zoom / 1.5)} title="Alejar" className={boton}>
+                <Minus className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={vistaInicial} title="Vista inicial" className={boton}>
+                <Maximize2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={alternarPantallaCompleta}
+                title={pantallaCompleta ? 'Salir de pantalla completa' : 'Pantalla completa'}
+                aria-pressed={pantallaCompleta}
+                className={boton}
+              >
+                {pantallaCompleta ? <Shrink className="w-4 h-4" /> : <Expand className="w-4 h-4" />}
+              </button>
+            </div>
+          );
+        }}
+      </AnclaBorde>
 
-      {/* Controles de zoom: acercar, alejar y volver a la vista inicial */}
-      <div className="absolute top-12 right-3 z-10 flex flex-col rounded-lg border border-gray-300 bg-white/90 shadow-sm overflow-hidden">
-        <button type="button" onClick={() => zoomAnimado(vista.zoom * 1.5)} title="Acercar" className="p-1.5 hover:bg-white text-gray-700">
-          <Plus className="w-4 h-4" />
-        </button>
-        <button type="button" onClick={() => zoomAnimado(vista.zoom / 1.5)} title="Alejar" className="p-1.5 hover:bg-white text-gray-700 border-t border-gray-200">
-          <Minus className="w-4 h-4" />
-        </button>
-        <button type="button" onClick={vistaInicial} title="Vista inicial" className="p-1.5 hover:bg-white text-gray-700 border-t border-gray-200">
-          <Maximize2 className="w-4 h-4" />
-        </button>
-        <button
-          type="button"
-          onClick={alternarPantallaCompleta}
-          title={pantallaCompleta ? 'Salir de pantalla completa' : 'Pantalla completa'}
-          aria-pressed={pantallaCompleta}
-          className="p-1.5 hover:bg-white text-gray-700 border-t border-gray-200"
-        >
-          {pantallaCompleta ? <Shrink className="w-4 h-4" /> : <Expand className="w-4 h-4" />}
-        </button>
-      </div>
-
-      {/* Botón de leyenda: en la esquina inferior derecha, flotando sobre el mapa (no lo mueve) */}
+      {/* Botón de leyenda, flotando sobre el mapa */}
+      <AnclaBorde anclaje={anclaLeyenda} onMover={setAnclaLeyenda}>
+        {() => (
       <button
         onClick={() => setShowLeyenda(!showLeyenda)}
         title={showLeyenda ? 'Ocultar leyenda' : 'Ver leyenda'}
         aria-expanded={showLeyenda}
-        className={`absolute bottom-3 right-3 z-10 flex items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
+        className={`flex items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
           showLeyenda
             ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
             : 'bg-white/90 hover:bg-white text-gray-700 border-gray-300'
@@ -1698,12 +1720,18 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
         <Info className="w-3.5 h-3.5" />
         Leyenda
       </button>
+        )}
+      </AnclaBorde>
 
-      {/* La leyenda se abre justo encima del botón */}
+      {/* La leyenda se abre en el mismo lado que su botón */}
       {showLeyenda && (
         // Ocupa como máximo el alto del mapa (de arriba hasta el botón): si no entra, la leyenda hace scroll
         // por dentro en vez de cortarse arriba. El espacio vacío deja pasar los clics al mapa.
-        <div className="absolute top-3 bottom-13 right-3 z-20 flex flex-col justify-end pointer-events-none">
+        <div
+          className={`absolute top-13 bottom-13 z-20 flex flex-col pointer-events-none ${
+            anclaLeyenda.borde === 'izquierda' ? 'left-28' : anclaLeyenda.borde === 'derecha' ? 'right-28' : anclaLeyenda.pos < 0.5 ? 'left-3' : 'right-3'
+          } ${anclaLeyenda.borde === 'arriba' ? 'justify-start' : 'justify-end'}`}
+        >
           <div className="pointer-events-auto min-h-0 flex">
             <LeyendaMapa onClose={() => setShowLeyenda(false)} escenario={escenario} />
           </div>

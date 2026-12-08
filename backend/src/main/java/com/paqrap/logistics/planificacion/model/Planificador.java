@@ -129,6 +129,8 @@ public class Planificador {
             return new ArrayList<>();
         }
 
+        quitarParadasAnteriores(pedidosPendientes);
+
         // Ordenar pedidos de menor a mayor holgura (RF-04) según el instante simulado
         List<Pedido> pedidosOrdenados = ordenarPorHolgura(pedidosPendientes, instante);
 
@@ -255,6 +257,19 @@ public class Planificador {
         }
         restantes.addAll(desplazados);
         return restantes;
+    }
+
+    /**
+     * Un pedido pendiente puede conservar la parada de una ruta anterior (operación reiniciada o unidad
+     * averiada). Cada pedido admite una sola parada, así que hay que quitarla antes de planificarlo de nuevo;
+     * de lo contrario falla el ciclo completo y ninguna unidad sale.
+     */
+    private void quitarParadasAnteriores(List<Pedido> pendientes) {
+        if (em == null) return;
+        List<Long> ids = pendientes.stream().map(Pedido::getId).filter(java.util.Objects::nonNull)
+                .collect(Collectors.toList());
+        if (ids.isEmpty()) return;
+        em.createQuery("delete from ParadaRuta p where p.pedido.id in :ids").setParameter("ids", ids).executeUpdate();
     }
 
     /** Reparte entre unidades libres los pedidos que no cupieron en una sola; devuelve lo que aún falta atender. */
