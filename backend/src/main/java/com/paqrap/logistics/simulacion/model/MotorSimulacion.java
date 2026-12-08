@@ -331,11 +331,19 @@ public class MotorSimulacion {
                             }
                         });
                 if (operacion) {
-                    // Sus rutas se cerraron: los vehículos quedan libres donde están para la nueva planificación
+                    // Sus rutas se cerraron: la flota vuelve a partir del almacén central, como al inicio de
+                    // cualquier escenario. Una unidad averiada se queda donde está.
+                    com.paqrap.logistics.redvial.model.Ubicacion central = almacenRepository.findAll().stream()
+                            .filter(al -> al instanceof com.paqrap.logistics.almacen.model.AlmacenCentral)
+                            .map(com.paqrap.logistics.almacen.model.Almacen::getUbicacion)
+                            .findFirst().orElse(new com.paqrap.logistics.redvial.model.Ubicacion(27, 14));
                     unidadRepository.findAll().stream()
-                            .filter(u -> u.getEstadoOperativo() == EstadoOperativo.EN_RUTA)
+                            .filter(u -> u.getEstadoOperativo() != EstadoOperativo.AVERIADA)
                             .forEach(u -> {
-                                u.setEstadoOperativo(EstadoOperativo.DISPONIBLE);
+                                if (u.getEstadoOperativo() == EstadoOperativo.EN_RUTA) {
+                                    u.setEstadoOperativo(EstadoOperativo.DISPONIBLE);
+                                }
+                                u.setUbicacionActual(new com.paqrap.logistics.redvial.model.Ubicacion(central.getPosX(), central.getPosY()));
                                 u.setCargaActual(0);
                                 unidadRepository.save(u);
                             });
