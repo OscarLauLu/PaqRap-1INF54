@@ -194,10 +194,12 @@ public class Planificador {
             }
         }
 
-        // Los que la flota libre no pudo atender: se intenta incorporarlos a unidades en ruta (insertando o
+        // Los que la flota libre no pudo atender (ni por partes): se intenta incorporarlos a unidades en ruta (insertando o
         // cediendo el lugar de un pedido con más plazo)
         List<Pedido> sinAtender = pedidosOrdenados.stream()
                 .filter(p -> p.getEstado() == EstadoPedido.REGISTRADO).collect(Collectors.toList());
+        // Entregas parciales: lo que no cupo en una sola unidad se reparte entre las libres que llegan a tiempo
+        sinAtender = repartirEnParciales(sinAtender, instante, refrigerios, rutasConfirmadas);
         if (!sinAtender.isEmpty()) {
             desviarSinAtender(sinAtender, instante, refrigerios, desvios);
         }
@@ -210,8 +212,6 @@ public class Planificador {
 
     /** Holgura (h) por debajo de la cual un pedido se considera urgente para desviar una unidad en ruta. */
     private static final double URGENTE_HOLGURA_H = 12.0;
-    /** Km extra máximos que se aceptan agregar a una ruta en curso para un pedido urgente (si no, sale una unidad nueva). */
-    private static final double KM_EXTRA_MAX_URGENTE = 12.0;
 
     /** Rutas que cada unidad lleva en curso y que admiten cambios. */
     private List<Ruta> rutasEnCurso() {
@@ -231,7 +231,11 @@ public class Planificador {
         };
     }
 
-    /** Pedidos urgentes que entran a una unidad en ruta sin sobrecostos grandes; devuelve los que quedan por planificar. */
+    /**
+     * Prioridad por plazo: cada pedido urgente toma, si llega a tiempo, el lugar de uno holgado en una unidad que
+     * ya va en ruta (o entra en una que aún no sale). Devuelve los que quedan por planificar con la flota libre,
+     * incluidos los desplazados.
+     */
     private List<Pedido> desviarUrgentes(List<Pedido> ordenados, LocalDateTime instante, ControlRefrigerios refrigerios,
                                          List<DesvioRutas.Desvio> desvios) {
         List<Pedido> urgentes = ordenados.stream()
@@ -241,10 +245,95 @@ public class Planificador {
         List<Ruta> rutas = rutasEnCurso();
         if (rutas.isEmpty()) return ordenados;
         List<Pedido> restantes = new ArrayList<>(ordenados);
+        List<Pedido> desplazados = new ArrayList<>();
         for (Pedido p : urgentes) {
-            if (aplicarDesvio(p, rutas, instante, refrigerios, KM_EXTRA_MAX_URGENTE, false, desvios)) restantes.remove(p);
+            if (aplicarDesvio(p, rutas, instante, refrigerios, Double.MAX_VALUE, em != null, desvios)) {
+                restantes.removeIf(q -> q == p);
+                Pedido cedido = desvios.get(desvios.size() - 1).cedido();
+                if (cedido != null) desplazados.add(cedido);
+            }
         }
+        restantes.addAll(desplazados);
         return restantes;
+    }
+
+    /** Reparte entre unidades libres los pedidos que no cupieron en una sola; devuelve lo que aún falta atender. */
+    private List<Pedido> repartirEnParciales(List<Pedido> sinAtender, LocalDateTime instante,
+                                             ControlRefrigerios refrigerios, List<Ruta> confirmadas) {
+        if (sinAtender.isEmpty()) return sinAtender;
+        List<UnidadTransporte> libres = new ArrayList<>(
+                unidadRepository.findByDadaDeBajaFalseAndEstadoOperativo(EstadoOperativo.DISPONIBLE));
+        // Una unidad que acaba de recibir ruta en este ciclo ya no está libre
+        Set<String> ocupadas = confirmadas.stream().filter(r -> r.getUnidadTransporte() != null)
+                .map(r -> r.getUnidadTransporte().getCodigo()).collect(Collectors.toSet());
+        libres.removeIf(u -> ocupadas.contains(u.getCodigo()));
+        List<Pedido> faltantes = new ArrayList<>();
+        List<Almacen> almacenes = almacenRepository.findAll();
+        for (Pedido p : sinAtender) {
+            List<EntregasParciales.Parte> partes = EntregasParciales.repartir(p, libres, redVial,
+                    u -> {
+                        LocalDateTime fin = refrigerios != null ? refrigerios.finRefrigerio(u.getCodigo()) : null;
+                        return fin != null && fin.isAfter(instante) ? fin : instante;
+                    },
+                    refrigerios == null ? null : (u, salida) -> com.paqrap.logistics.flota.model.VentanaRefrigerio
+                            .limiteRetorno(salida, refrigerios.comioEnTurno(u.getCodigo(), salida)));
+            for (EntregasParciales.Parte parte : partes) {
+                boolean ultima = parte.cantidad() >= p.getCantidadUnidades();
+                Pedido entrega = ultima ? p : separarParte(p, parte.cantidad());
+                confirmadas.add(despachar(entrega, parte, almacenes));
+            }
+            if (p.getEstado() == EstadoPedido.REGISTRADO) faltantes.add(p);
+        }
+        return faltantes;
+    }
+
+    /** Separa {@code cantidad} unidades del pedido en una parte propia (mismo destino y plazo). */
+    private Pedido separarParte(Pedido p, int cantidad) {
+        Pedido parte = Pedido.builder()
+                .codigo(p.getCodigo() + "-P" + java.util.UUID.randomUUID().toString().substring(0, 4))
+                .codigoPadre(p.getCodigoPadre() != null ? p.getCodigoPadre() : p.getCodigo())
+                .cantidadUnidades(cantidad)
+                .fechaHoraRegistro(p.getFechaHoraRegistro())
+                .plazoLimiteEntrega(p.getPlazoLimiteEntrega())
+                .estado(EstadoPedido.REGISTRADO)
+                .tipoEntrega(p.getTipoEntrega())
+                .nivelCriticidad(p.getNivelCriticidad())
+                .destino(new Ubicacion(p.getDestino().getPosX(), p.getDestino().getPosY()))
+                .cliente(p.getCliente())
+                .build();
+        p.setCantidadUnidades(p.getCantidadUnidades() - cantidad);
+        pedidoRepository.save(p);
+        return pedidoRepository.save(parte);
+    }
+
+    /** Confirma y guarda la ruta de una unidad con una sola parada (parte de un pedido). */
+    private Ruta despachar(Pedido pedido, EntregasParciales.Parte parte, List<Almacen> almacenes) {
+        Ruta ruta = Ruta.builder()
+                .codigo("RUT-" + java.util.UUID.randomUUID().toString().substring(0, 8))
+                .fechaHoraGeneracion(parte.salida())
+                .estado(EstadoRuta.PLANIFICADA)
+                .unidadTransporte(parte.unidad())
+                .distanciaTotalKm(parte.distanciaKm())
+                .build();
+        ruta.agregarParada(com.paqrap.logistics.planificacion.model.ParadaRuta.builder()
+                .pedido(pedido).horaEstimadaLlegada(parte.llegada()).build());
+        ruta.calcularCosto(parte.unidad().getTipo().getCostoPorKm());
+        ruta.calcularTiempoEstimado();
+        Almacen origen = almacenDeSalida(ruta, seleccionarAlmacenOrigen(pedido), almacenes);
+        ruta.setAlmacenOrigen(origen);
+        if (origen != null && origen.tieneStockSuficiente(parte.cantidad())) {
+            origen.descontarStock(parte.cantidad(), ruta.getCodigo());
+        }
+        rutaRepository.save(ruta);
+        pedido.setEstado(EstadoPedido.PLANIFICADO);
+        pedido.setRutaAsignadaId(ruta.getId());
+        pedido.setUnidadAsignadaId(parte.unidad().getCodigo());
+        pedidoRepository.save(pedido);
+        if (parte.unidad().getEstadoOperativo() != EstadoOperativo.EN_REFRIGERIO) {
+            parte.unidad().cambiarEstado(EstadoOperativo.EN_RUTA);
+            unidadRepository.save(parte.unidad());
+        }
+        return ruta;
     }
 
     private void desviarSinAtender(List<Pedido> sinAtender, LocalDateTime instante, ControlRefrigerios refrigerios,

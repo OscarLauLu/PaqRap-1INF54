@@ -36,10 +36,15 @@ public final class CaminoRuta {
         } else {
             puntos.add(r.getAlmacenOrigen().getUbicacion());
         }
-        r.getParadas().stream()
-                .sorted(Comparator.comparingInt(ParadaRuta::getOrden))
-                .filter(p -> p.getPedido() != null && p.getPedido().getDestino() != null)
-                .forEach(p -> puntos.add(p.getPedido().getDestino()));
+        boolean porGirar = r.desvioVigente();
+        for (ParadaRuta p : r.getParadas().stream().sorted(Comparator.comparingInt(ParadaRuta::getOrden)).toList()) {
+            if (p.getPedido() == null || p.getPedido().getDestino() == null) continue;
+            if (porGirar && !p.isEntregada()) {
+                puntos.add(r.puntoDesvio());   // la unidad giró aquí antes de ir a su siguiente parada
+                porGirar = false;
+            }
+            puntos.add(p.getPedido().getDestino());
+        }
         if (retorno != null) {
             puntos.add(retorno);
         }

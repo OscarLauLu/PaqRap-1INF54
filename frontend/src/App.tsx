@@ -222,7 +222,21 @@ export const App: React.FC = () => {
             buscarDesde = i;
           }
         }
+        let giroPendiente = r.puntoDesvio;
         for (const p of paradas) {
+          // Unidad replanificada en marcha: antes del nuevo destino pasa por la esquina donde giró
+          if (giroPendiente && !p.entregada) {
+            const giro = giroPendiente;
+            giroPendiente = null;
+            const g = camino.findIndex((c, k) => k >= buscarDesde && mismaUbicacion(c, giro));
+            const hora = parsearFechaLocal(r.horaDesvio);
+            if (g === -1 || hora === null) horarioCompleto = false;
+            else {
+              horarioParadas.push({ idx: g, llegada: hora, salida: hora });
+              buscarDesde = g;
+              desde = g;
+            }
+          }
           const i = camino.findIndex((c, k) => k >= buscarDesde && mismaUbicacion(c, p.destino));
           if (i === -1) { horarioCompleto = false; continue; }
           buscarDesde = i;

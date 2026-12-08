@@ -35,6 +35,9 @@ export interface RutaApi {
   puntoTrasvase?: Ubicacion | null;
   llegadaTrasvase?: string | null;
   finTrasvase?: string | null;
+  /** Replanificación: esquina donde la unidad en marcha cambió de destino, y a qué hora */
+  puntoDesvio?: Ubicacion | null;
+  horaDesvio?: string | null;
 }
 
 export const rutasApi = {

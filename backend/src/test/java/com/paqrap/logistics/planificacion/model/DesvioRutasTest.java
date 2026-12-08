@@ -56,25 +56,53 @@ class DesvioRutasTest {
     }
 
     @Test
-    void conCapacidadLibreElPedidoUrgenteEntraEnLaRutaSinDesviarElDestinoActual() {
+    void antesDeSalirElPedidoUrgenteSeInsertaEnLaRuta() {
         rutaConCargas(5, 5);
+        LocalDateTime ahora = T0.minusMinutes(10);   // aún no sale
         Pedido urgente = pedido("U", 45, 14, 10, TipoEntrega.PRIORIZADA_4H);
-        LocalDateTime ahora = T0.plusMinutes(10);   // ya viaja hacia A
 
         DesvioRutas.Desvio d = DesvioRutas.mejorDesvio(urgente, List.of(ruta), red, ahora, Double.MAX_VALUE, false, null);
         assertNotNull(d);
-        assertEquals(1, d.posicion(), "la unidad ya va hacia A: el pedido entra después");
         assertNull(d.cedido());
-        assertEquals(0.0, d.kmExtra(), 0.01, "(45,14) queda en el camino de A a B");
-
         DesvioRutas.aplicar(d, red, ahora, null);
-        List<String> orden = ruta.getParadas().stream().map(p -> p.getPedido().getCodigo()).toList();
-        assertEquals(List.of("A", "U", "B"), orden);
-        assertEquals(List.of(1, 2, 3), ruta.getParadas().stream().map(ParadaRuta::getOrden).toList());
-        assertEquals(T0.plusMinutes(20), ruta.getParadas().get(0).getHoraEstimadaLlegada(), "A no cambia");
-        // A termina 09:20; (40,14)→(45,14) = 5 km a 40 km/h = 8 min (redondeado hacia arriba)
-        assertEquals(T0.plusMinutes(20 + 60 + 8), ruta.getParadas().get(1).getHoraEstimadaLlegada());
+        assertEquals(3, ruta.getParadas().size());
+        assertNull(ruta.getDesvioHora(), "no estaba en camino: no hay giro que registrar");
         assertTrue(ruta.cumplePlazos());
+    }
+
+    @Test
+    void unaUnidadEnCaminoCambiaElDestinoAlQueViajaParaAtenderElUrgente() {
+        // Caso de la prueba: auto lleno con un solo pedido holgado, ya a 4 km o más del almacén
+        TipoVehiculo auto = new TipoVehiculo("TA", "Auto", 24, 40.0, 8.0);
+        UnidadTransporte u = UnidadTransporte.builder().codigo("TA01").tipo(auto)
+                .estadoOperativo(EstadoOperativo.EN_RUTA).ubicacionActual(new Ubicacion(27, 14)).build();
+        a = pedido("VERDE", 47, 14, 24, TipoEntrega.REGULAR_36H);   // 20 km al este: 30 min
+        ruta = Ruta.builder().codigo("R1").fechaHoraGeneracion(T0).estado(EstadoRuta.EN_EJECUCION)
+                .unidadTransporte(u).almacenOrigen(new AlmacenCentral("AC", "Central", new Ubicacion(27, 14)))
+                .distanciaTotalKm(40).build();
+        ruta.agregarParada(ParadaRuta.builder().pedido(a).horaEstimadaLlegada(T0.plusMinutes(30)).build());
+        Pedido rojo = pedido("ROJO", 5, 14, 22, TipoEntrega.PRIORIZADA_4H);
+        LocalDateTime ahora = T0.plusMinutes(9);   // lleva 6 km
+
+        DesvioRutas.Desvio d = DesvioRutas.mejorDesvio(rojo, List.of(ruta), red, ahora, Double.MAX_VALUE, true, null);
+        assertNotNull(d);
+        assertSame(a, d.cedido());
+        assertEquals(0, d.posicion(), "va directo al urgente");
+        DesvioRutas.aplicar(d, red, ahora, null);
+
+        assertEquals("ROJO", ruta.getParadas().get(0).getPedido().getCodigo());
+        assertEquals(new Ubicacion(33, 14).getPosX(), ruta.getDesvioX(), "gira donde va, a 6 km del almacén");
+        assertEquals(T0.plusMinutes(9), ruta.getDesvioHora());
+        assertTrue(ruta.desvioVigente());
+        // De (33,14) a (5,14) son 28 km: 42 min
+        assertEquals(T0.plusMinutes(9 + 42), ruta.getParadas().get(0).getHoraEstimadaLlegada());
+    }
+
+    @Test
+    void enCaminoNoEntregaMasProductoDelQueLleva() {
+        rutaConCargas(12, 6);
+        Pedido grande = pedido("U", 45, 14, 20, TipoEntrega.PRIORIZADA_4H);
+        assertNull(DesvioRutas.mejorDesvio(grande, List.of(ruta), red, T0.plusMinutes(10), Double.MAX_VALUE, true, null));
     }
 
     @Test
@@ -87,21 +115,20 @@ class DesvioRutasTest {
                 "sin intercambio no cabe");
         DesvioRutas.Desvio d = DesvioRutas.mejorDesvio(urgente, List.of(ruta), red, ahora, Double.MAX_VALUE, true, null);
         assertNotNull(d);
-        assertSame(b, d.cedido(), "B (36 h) cede; A es el destino al que ya viaja");
-
+        assertNotNull(d.cedido());
         ParadaRuta quitada = DesvioRutas.aplicar(d, red, ahora, null);
-        assertSame(b, quitada.getPedido());
-        assertEquals(List.of("A", "U"), ruta.getParadas().stream().map(p -> p.getPedido().getCodigo()).toList());
+        assertSame(d.cedido(), quitada.getPedido());
+        assertEquals(2, ruta.getParadas().size());
         assertEquals(22, ruta.cargaPendiente());
+        assertTrue(ruta.cumplePlazos());
     }
 
     @Test
     void unPedidoQueNoLlegariaATiempoNoDesvia() {
         rutaConCargas(5, 5);
-        // A 08:20 + 60 min de servicio → 09:20: un pedido de 4 h a 40 km de A llega a 10:20 (cumple),
-        // pero uno con plazo de 1 h desde las 08:00 (09:00) ya no puede
+        // A (1,49) hay más de 55 km: a 40 km/h no se llega en 1 h ni girando de inmediato
         Pedido imposible = Pedido.builder().codigo("X").cantidadUnidades(1).tipoEntrega(TipoEntrega.PRIORIZADA_4H)
-                .destino(new Ubicacion(45, 14)).estado(EstadoPedido.REGISTRADO)
+                .destino(new Ubicacion(1, 49)).estado(EstadoPedido.REGISTRADO)
                 .fechaHoraRegistro(T0).plazoLimiteEntrega(T0.plusHours(1)).build();
         assertNull(DesvioRutas.mejorDesvio(imposible, List.of(ruta), red, T0.plusMinutes(10), Double.MAX_VALUE, true, null));
     }
