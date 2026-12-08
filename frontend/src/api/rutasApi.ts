@@ -20,6 +20,8 @@ export interface RutaApi {
   id: number;
   codigo: string;
   unidadCodigo: string;
+  almacenOrigenCodigo?: string | null;
+  almacenOrigenNombre?: string | null;
   estado: 'PLANIFICADA' | 'EN_EJECUCION' | 'COMPLETADA' | 'REPLANIFICADA' | string;
   /** Hora simulada en que el vehículo sale del almacén */
   fechaHoraGeneracion?: string;

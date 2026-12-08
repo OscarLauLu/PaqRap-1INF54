@@ -10,6 +10,20 @@ import { ReportesDiariosCard } from './ReportesDiariosCard';
 
 const formatSoles = (valor: number) => `S/ ${valor.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+const ESCENARIO_LABEL: Record<string, string> = {
+  DIA_A_DIA: 'Operación día a día',
+  SIMULACION_5D: 'Simulación 5D',
+  COLAPSO_LOGISTICO: 'Simulación de colapso',
+};
+
+const ESTADO_RUTA_LABEL: Record<string, string> = {
+  PLANIFICADA: 'Planificada',
+  EN_EJECUCION: 'En ejecución',
+  COMPLETADA: 'Completada',
+  REPLANIFICADA: 'Replanificada',
+  CANCELADA: 'Cancelada',
+};
+
 const BarraEntrega: React.FC<{ etiqueta: string; icono: React.ElementType; valor: number; max: number }> = ({
   etiqueta,
   icono: Icono,
@@ -170,7 +184,7 @@ export const ReportePage: React.FC = () => {
         <div>
           <h2 className="text-lg font-bold text-ink-900">Resumen de desempeño</h2>
           <p className="text-xs text-ink-400">
-            {ultimo.codigo} · {ultimo.escenario.replace(/_/g, ' ')} · Fin: {ultimo.fechaHoraFin ? new Date(ultimo.fechaHoraFin).toLocaleString('es-PE') : '—'}
+            {ultimo.codigo} · {ESCENARIO_LABEL[ultimo.escenario] ?? ultimo.escenario.replace(/_/g, ' ')} · Fin: {ultimo.fechaHoraFin ? new Date(ultimo.fechaHoraFin).toLocaleString('es-PE') : '—'}
           </p>
         </div>
         <button
@@ -301,7 +315,7 @@ export const ReportePage: React.FC = () => {
                             <td className="px-3 py-2 font-semibold text-brand-600">{r.unidadCodigo}</td>
                             <td className="px-3 py-2">
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                                {r.estado}
+                                {ESTADO_RUTA_LABEL[r.estado] ?? r.estado}
                               </span>
                             </td>
                             <td className="px-3 py-2 text-ink-500">

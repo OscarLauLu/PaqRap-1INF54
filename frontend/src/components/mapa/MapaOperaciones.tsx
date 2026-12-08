@@ -86,9 +86,8 @@ const parsePuntos = (texto: string): Array<[number, number]> =>
 
 // Área total: la ciudad mide 70 × 50 km, con 1 km de margen alrededor
 const BASE = { x: -1, y: -1, w: 72, h: 52 };
-// Tamaño de los cuadros: 2 = cada cuadro de 1 km se ve el doble de grande que con la ciudad
-// completa en pantalla. Súbelo o bájalo (p. ej. 1.5 o 2.5) para ajustar el tamaño.
-const ESCALA = 1.2; // zoom con el que arranca el mapa
+// C10: arrancar con zoom = 1 muestra toda la ciudad (70 × 50 km) y todos sus elementos de una sola vez
+const ESCALA = 1; // zoom con el que arranca el mapa
 // Zoom: el usuario puede acercar o alejar de forma continua (rueda del mouse o botones + / −)
 const ZOOM_MIN = 1;
 const ZOOM_MAX = 8;
@@ -375,13 +374,13 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
   const [arrastrando, setArrastrando] = useState(false);
   const animZoom = useRef<number | null>(null);
 
-  // Unidades del mapa (km) por píxel de pantalla. Con preserveAspectRatio "slice" el mapa llena
-  // todo el recuadro (sin franjas vacías), así que manda el lado con más píxeles por km.
+  // Unidades del mapa (km) por píxel de pantalla. Con preserveAspectRatio "meet" se garantiza ver
+  // la ciudad completa (70 × 50 km) sin recortes al iniciar (C10).
   const kmPorPixel = (zoom = vistaRef.current.zoom) => {
     const el = svgRef.current;
     if (!el) return 0;
     const r = el.getBoundingClientRect();
-    return Math.min(anchoVista(zoom) / r.width, altoVista(zoom) / r.height);
+    return Math.max(anchoVista(zoom) / r.width, altoVista(zoom) / r.height);
   };
 
   /** Mantiene la vista dentro de la ciudad usando lo que realmente se ve en pantalla
@@ -499,7 +498,11 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
   const unidadesConPedidoSel = new Set(
     pedidoSelCodigo
       ? listaRutas
-          .filter((r) => (r.codigosPedidos ?? []).includes(pedidoSelCodigo))
+          .filter(
+            (r) =>
+              (r.codigosPedidos ?? []).includes(pedidoSelCodigo) &&
+              (!selectedUnidadCodigo || r.unidadCodigo === selectedUnidadCodigo),
+          )
           .map((r) => r.unidadCodigo)
       : [],
   );
@@ -1116,7 +1119,7 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
           arrastrando ? 'cursor-grabbing' : eligiendoUbicacion ? 'cursor-crosshair' : 'cursor-grab'
         }`}
         viewBox={viewBox}
-        preserveAspectRatio="xMidYMid slice"
+        preserveAspectRatio="xMidYMid meet"
         onPointerDown={alPresionar}
         onPointerMove={alMover}
         onPointerUp={alSoltar}
@@ -1183,7 +1186,10 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
             return null; // si la unidad está en el almacén y no en ruta, no mostrar trazo residual
           }
           const codigoSel = seleccion?.tipo === 'vehiculo' ? seleccion.codigo : selectedUnidadCodigo;
-          const contienePedidoSel = !!pedidoSelCodigo && (r.codigosPedidos?.includes(pedidoSelCodigo) ?? false);
+          const contienePedidoSel =
+            !!pedidoSelCodigo &&
+            (r.codigosPedidos?.includes(pedidoSelCodigo) ?? false) &&
+            (!selectedUnidadCodigo || r.unidadCodigo === selectedUnidadCodigo);
           const esSel = (codigoSel === r.unidadCodigo) || contienePedidoSel;
           const hayOtraSel = (!!codigoSel || !!pedidoSelCodigo) && !esSel;
           let d: string;
@@ -1348,9 +1354,11 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
             (seleccion?.tipo === 'almacen' && seleccion.codigo === alm.codigo) ||
             selectedAlmacenCodigo === alm.codigo;
 
+          const semAlmEtq =
+            semAlm === 'VACIO' ? 'Vacío' : semAlm === 'ROJO' ? 'Crítico' : semAlm === 'AMBAR' ? 'Medio' : 'Óptimo';
           const tooltip = isCentral
-            ? `${alm.nombre} · Stock Ilimitado`
-            : `${alm.nombre} · Stock: ${stockAlm}/${capAlm} u (${pctAlm}%) · Semáforo: ${semAlm}`;
+            ? `${alm.nombre} · Stock ilimitado`
+            : `${alm.nombre} · Stock: ${stockAlm}/${capAlm} u (${pctAlm}%) · Semáforo: ${semAlmEtq}`;
 
           return (
             <g
@@ -1364,8 +1372,19 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
               }}
             >
               <title>{tooltip}</title>
+              {/* Anillo de semáforo + vacío visible en el ícono del almacén (C21) */}
+              {!isCentral && (
+                <circle
+                  r={TAMANO_ICONO * 0.92}
+                  fill={semAlmColor}
+                  fillOpacity="0.18"
+                  stroke={semAlmColor}
+                  strokeWidth="0.22"
+                  className="transition-colors duration-500"
+                />
+              )}
               {esSel && (
-                <circle r={TAMANO_ICONO * 1.15} fill="none" stroke="#60A5FA" strokeWidth="0.18" className="animate-pulse" />
+                <circle r={TAMANO_ICONO * 1.2} fill="none" stroke="#60A5FA" strokeWidth="0.18" className="animate-pulse" />
               )}
               <g transform={`scale(${ESCALA_BODEGA})`} filter="url(#sombraIcono)">
                 <Bodega color={color} letra={letra} />
@@ -1460,7 +1479,9 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
 
               // Con ruta: posición y giro los pone la animación. Sin ruta: se ubica directo.
               const sobreRuta = trazados.has(u.codigo) && !averiado;
-              const tooltipU = `${u.tipoNombre} ${u.codigo} · Carga: ${u.cargaActual}/${capU} (${pctU}%) · Semáforo: ${semU}${
+              const semUEtq =
+                semU === 'VACIO' ? 'Vacío' : semU === 'ROJO' ? 'Lleno' : semU === 'AMBAR' ? 'Medio' : 'Bajo';
+              const tooltipU = `${u.tipoNombre} ${u.codigo} · Carga: ${u.cargaActual}/${capU} (${pctU}%) · Semáforo: ${semUEtq}${
                 averiado ? ' · averiado' : u.estadoOperativo === 'EN_REFRIGERIO' ? ' · en refrigerio' : enMovimiento ? ' · en ruta' : ' · detenido'
               }`;
 
@@ -1481,18 +1502,26 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
                   transform={sobreRuta ? undefined : `translate(${ux} ${uy})`}
                 >
                   <title>{tooltipU}</title>
+                  {/* Halo de semáforo + vacío según stock/ocupación de la UT (C27) */}
+                  <circle
+                    r={TAMANO_ICONO * 0.62}
+                    fill={semUColor}
+                    fillOpacity="0.2"
+                    stroke={semUColor}
+                    strokeWidth="0.16"
+                  />
                   {(isSelected || llevaPedidoSel) && (
-                    <circle r={TAMANO_ICONO * 0.85} fill="none" stroke={llevaPedidoSel ? '#2563EB' : '#60A5FA'} strokeWidth="0.16" className="animate-pulse" />
+                    <circle r={TAMANO_ICONO * 0.9} fill="none" stroke={llevaPedidoSel ? '#2563EB' : '#60A5FA'} strokeWidth="0.16" className="animate-pulse" />
                   )}
 
                   {/* Badge semáforo de ocupación de la UT */}
                   <circle
-                    cx={-TAMANO_ICONO * 0.45}
-                    cy={-TAMANO_ICONO * 0.45}
-                    r={0.2}
+                    cx={-TAMANO_ICONO * 0.48}
+                    cy={-TAMANO_ICONO * 0.48}
+                    r={0.26}
                     fill={semUColor}
                     stroke="#FFFFFF"
-                    strokeWidth="0.06"
+                    strokeWidth="0.07"
                   />
 
                   {/* 2) Grupo interior: gira sobre el centro del vehículo (el eje Y del SVG va hacia abajo,

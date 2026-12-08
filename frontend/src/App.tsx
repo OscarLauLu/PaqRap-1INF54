@@ -81,6 +81,7 @@ export const App: React.FC = () => {
     setSelectedAlmacenCodigo(null);
     setSelectedPedidoCodigo(null);
     setSelectedProductoId(null);
+    setPanelAbierto(true);
   };
 
   const seleccionarAlmacen = (codigo: string | null) => {
@@ -92,6 +93,7 @@ export const App: React.FC = () => {
     setSelectedUnidadCodigo(null);
     setSelectedPedidoCodigo(null);
     setSelectedProductoId(null);
+    setPanelAbierto(true);
   };
 
   const seleccionarPedido = (codigo: string | null) => {
@@ -104,6 +106,7 @@ export const App: React.FC = () => {
     setSelectedProductoId(null);
     setSelectedUnidadCodigo(null);
     setSelectedAlmacenCodigo(null);
+    setPanelAbierto(true);
   };
 
   const seleccionarProducto = (codPed: string, prodId: string, uCod?: string) => {
@@ -119,18 +122,41 @@ export const App: React.FC = () => {
     setSelectedAlmacenCodigo(null);
   };
 
-  // Reloj en tiempo real presente y tiempo transcurrido real (reloj de pared)
+  // Reloj en tiempo real presente y tiempo transcurrido real (reloj de pared, C14-C15)
   const [relojReal, setRelojReal] = useState<Date>(() => new Date());
-  const [tiempoInicioReal] = useState<number>(() => Date.now());
+  const [tiempoInicioReal, setTiempoInicioReal] = useState<number>(() => Date.now());
+  const [tiempoFinReal, setTiempoFinReal] = useState<number | null>(null);
   useEffect(() => {
     const t = setInterval(() => setRelojReal(new Date()), 1000);
     return () => clearInterval(t);
   }, []);
 
+  // Reinicia el cronómetro real al arrancar una nueva simulación y lo congela al finalizar
+  const inicioSimRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const inicio = reloj.instanteInicio;
+    if (inicio && inicio !== inicioSimRef.current) {
+      inicioSimRef.current = inicio;
+      setTiempoInicioReal(Date.now());
+      setTiempoFinReal(null);
+    }
+    const terminada =
+      reloj.estadoEjecucion === 'FINALIZADA' ||
+      reloj.estadoEjecucion === 'DETENIDA_POR_COLAPSO';
+    if (terminada) {
+      setTiempoFinReal((prev) => prev ?? Date.now());
+    } else if (reloj.estadoEjecucion === 'EN_EJECUCION') {
+      setTiempoFinReal(null);
+    }
+  }, [reloj.instanteInicio, reloj.estadoEjecucion]);
+
   const getTranscurridoReal = () => {
-    const seg = Math.max(0, Math.floor((Date.now() - tiempoInicioReal) / 1000));
-    const min = Math.floor(seg / 60);
+    const refFin = tiempoFinReal ?? relojReal.getTime();
+    const seg = Math.max(0, Math.floor((refFin - tiempoInicioReal) / 1000));
+    const h = Math.floor(seg / 3600);
+    const min = Math.floor((seg % 3600) / 60);
     const s = seg % 60;
+    if (h > 0) return `${h} h ${min} min`;
     return min > 0 ? `${min} min ${s} s` : `${s} s`;
   };
 
@@ -469,7 +495,7 @@ export const App: React.FC = () => {
           onFinalizarSimulacion={terminar}
           totalAlertas={0}
           isSimulating={motorActivo && !sinDatos}
-          userName="Jones Ferdinand"
+          userName="Operador PaqRap"
           title={titulos[activeSection]?.title ?? 'PAQRAP'}
           subtitle={titulos[activeSection]?.subtitle}
           showFinalizar={activeSection === 'simulacion' && !esOperacion}
@@ -511,45 +537,36 @@ export const App: React.FC = () => {
             {barraVisible && (
             <div className="flex flex-wrap justify-between items-center gap-3 mb-4 px-1 text-xs md:text-sm">
               <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-                {esOperacion ? (
+                {!esOperacion && (
                   <>
-                    {/* Operación día a día: 2 datos de tiempo (momento actual y tiempo transcurrido) */}
-                    <div className="text-ink-400 font-semibold">
-                      Fecha y hora: <span className="text-ink-900 font-bold ml-1">{relojReal.toLocaleDateString('es-PE')} {relojReal.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}</span>
-                    </div>
-
-                    <div className="flex items-center text-ink-400 font-semibold">
-                      <ClockIcon className="w-4 h-4 mr-1 text-brand-500" /> Transcurrido:
-                      <span className="text-ink-900 font-bold ml-1">{getTranscurridoReal()}</span>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    {/* Simulaciones (5D y Colapso): inicio elegido + 4 datos de tiempo */}
-                    {/* 0. Fecha y hora de inicio que se eligió en Configuración (no se pierde) */}
-                    <div className="text-ink-400 font-semibold" title="Fecha y hora de inicio elegidas al configurar la simulación">
+                    {/* Simulaciones (5D y Colapso): inicio elegido + 4 datos de tiempo (C12-C16).
+                        No se presentan en Operación día a día según C12-C15. */}
+                    <div className="text-ink-500 font-semibold" title="Fecha y hora de inicio elegidas al configurar la simulación">
                       Inicio: <span className="text-ink-900 font-bold ml-1">{sinDatos || !reloj.instanteInicio ? '--' : new Date(reloj.instanteInicio).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
                     </div>
 
-                    {/* 1. Momento simulado */}
-                    <div className="text-ink-400 font-semibold">
+                    {/* 1. Momento simulado (C12) */}
+                    <div className="text-ink-500 font-semibold">
                       Simulado: <span className="text-ink-900 font-bold ml-1">{sinDatos ? '--' : formatFecha(reloj.instanteActual)}</span>
                     </div>
 
-                    {/* 2. Tiempo transcurrido simulado */}
-                    <div className="flex items-center text-ink-400 font-semibold">
-                      <ClockIcon className="w-4 h-4 mr-1 text-brand-500" /> Transcurrido:
+                    {/* 2. Tiempo transcurrido simulado (C13) */}
+                    <div className="flex items-center text-ink-500 font-semibold">
+                      <ClockIcon className="w-4 h-4 mr-1 text-brand-500" /> Transc. sim.:
                       <span className="text-ink-900 font-bold ml-1">{sinDatos ? '--' : getTranscurrido()}</span>
                     </div>
 
-                    <div className="text-ink-400 font-semibold">
+                    <div className="text-ink-500 font-semibold">
                       Día: <span className="text-ink-900 font-bold ml-1">{diaActual}</span>
                     </div>
 
-                    {/* 3 y 4. Momento actual (hora real) y tiempo transcurrido real */}
-                    <div className="text-ink-400 font-semibold border-l border-gray-200 pl-4">
-                      Hora real: <span className="text-ink-900 font-bold ml-1">{relojReal.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
-                      <span className="text-gray-400 font-normal ml-1">({getTranscurridoReal()})</span>
+                    {/* 3. Momento actual real fecha-hora (C14) y 4. Tiempo transcurrido real (C15) */}
+                    <div className="text-ink-500 font-semibold border-l border-gray-300 pl-4">
+                      Actual: <span className="text-ink-900 font-bold ml-1">{relojReal.toLocaleDateString('es-PE')} {relojReal.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}</span>
+                    </div>
+
+                    <div className="text-ink-500 font-semibold">
+                      Transc. real: <span className="text-ink-900 font-bold ml-1">{getTranscurridoReal()}</span>
                     </div>
                   </>
                 )}
