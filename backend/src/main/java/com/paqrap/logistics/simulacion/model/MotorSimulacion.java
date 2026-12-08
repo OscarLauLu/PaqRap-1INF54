@@ -942,6 +942,13 @@ public class MotorSimulacion {
                             startY = (prev.getPedido() != null && prev.getPedido().getDestino() != null) ? prev.getPedido().getDestino().getPosY() : 14;
                         }
 
+                        // Si giró en camino (replanificación), el tramo actual empieza en la esquina del giro
+                        if (r.desvioVigente() && startTime != null && r.getDesvioHora().isAfter(startTime)) {
+                            startTime = r.getDesvioHora();
+                            startX = r.getDesvioX();
+                            startY = r.getDesvioY();
+                        }
+
                         if (startTime != null && p.getPedido() != null && p.getPedido().getDestino() != null) {
                             if (!instante.isBefore(startTime)) {
                                 long totalMin = java.time.Duration.between(startTime, p.getHoraEstimadaLlegada()).toMinutes();

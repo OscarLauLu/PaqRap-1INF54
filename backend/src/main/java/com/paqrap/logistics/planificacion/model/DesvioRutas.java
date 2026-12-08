@@ -21,9 +21,10 @@ import java.util.function.Function;
  *   <li><b>Intercambio:</b> si va llena, el pedido toma el lugar de otro pendiente con mucho más plazo, que
  *   vuelve a la cola de planificación para otra unidad.</li>
  * </ul>
- * Reglas que nunca se rompen: ninguna parada pendiente de esa ruta pasa de su plazo límite, la unidad no se
- * desvía de la parada a la que ya viaja (solo cambian las siguientes, o todas si aún no sale de su punto), y su
- * conductor sigue pudiendo volver al almacén a tiempo para comer.
+ * Una unidad en camino puede cambiar incluso el destino al que viaja: gira en la siguiente esquina de su calle
+ * (queda registrado en la ruta para dibujarlo sin saltos). Reglas que nunca se rompen: ninguna parada pendiente
+ * de esa ruta pasa de su plazo límite, en camino solo se entrega el producto que ya lleva, y su conductor sigue
+ * pudiendo volver al almacén a tiempo para comer.
  */
 public final class DesvioRutas {
 
@@ -83,19 +84,21 @@ public final class DesvioRutas {
         if (!admiteDesvio(ruta)) return null;
         List<ParadaRuta> pendientes = pendientes(ruta);
         if (pendientes.isEmpty()) return null;
+        Salida salida = salida(ruta, red, ahora);
+        if (salida == null) return null;
         int capacidad = ruta.getUnidadTransporte().getTipo().getCapacidadMaxima();
         int carga = ruta.cargaPendiente();
-        int minPos = enMovimiento(ruta, ahora) ? 1 : 0;
+        int minPos = salida.puedeCambiarDestino() ? 0 : 1;
         List<Pedido> base = new ArrayList<>();
         for (ParadaRuta p : pendientes) base.add(p.getPedido());
 
         Desvio mejor = null;
-        // 1) Inserción, si sobra capacidad
-        if (carga + pedido.getCantidadUnidades() <= capacidad) {
-            for (int k = minPos; k <= base.size(); k++) {
+        // 1) Inserción: solo antes de salir (en camino no hay cómo cargar producto de más)
+        if (!salida.enCamino() && carga + pedido.getCantidadUnidades() <= capacidad) {
+            for (int k = 0; k <= base.size(); k++) {
                 List<Pedido> editada = new ArrayList<>(base);
                 editada.add(k, pedido);
-                Plan plan = simular(ruta, pendientes, base, editada, Math.min(k, base.size()), red, ahora, limiteRetorno);
+                Plan plan = simular(ruta, salida, pendientes, base, editada, k, red, limiteRetorno);
                 if (plan != null && plan.kmExtra() <= kmExtraMax
                         && (mejor == null || plan.kmExtra() < mejor.kmExtra())) {
                     mejor = new Desvio(ruta, pedido, null, k, plan.kmExtra(), costo(ruta, plan.kmExtra()));
@@ -104,19 +107,21 @@ public final class DesvioRutas {
         }
         if (mejor != null || !permitirIntercambio) return mejor;
 
-        // 2) Intercambio: el pedido toma el lugar de otro con mucho más plazo
+        // 2) Intercambio: el pedido toma el lugar de otro con mucho más plazo (el producto es el mismo:
+        //    lo que iba para uno se entrega al otro)
         for (int j = minPos; j < base.size(); j++) {
             Pedido cedido = base.get(j);
             if (cedido == null || cedido.getPlazoLimiteEntrega() == null) continue;
             if (cedido.getPlazoLimiteEntrega().isBefore(ahora.plusHours(HOLGURA_MIN_PARA_CEDER_H))) continue;
             if (cedido.getPlazoLimiteEntrega().isBefore(pedido.getPlazoLimiteEntrega().plusHours(VENTAJA_PLAZO_H))) continue;
             if (carga - cedido.getCantidadUnidades() + pedido.getCantidadUnidades() > capacidad) continue;
+            if (salida.enCamino() && pedido.getCantidadUnidades() > cedido.getCantidadUnidades()) continue;
             List<Pedido> sinCedido = new ArrayList<>(base);
             sinCedido.remove(j);
             for (int k = minPos; k <= sinCedido.size(); k++) {
                 List<Pedido> editada = new ArrayList<>(sinCedido);
                 editada.add(k, pedido);
-                Plan plan = simular(ruta, pendientes, base, editada, Math.min(k, j), red, ahora, limiteRetorno);
+                Plan plan = simular(ruta, salida, pendientes, base, editada, Math.min(k, j), red, limiteRetorno);
                 if (plan != null && plan.kmExtra() <= kmExtraMax
                         && (mejor == null || plan.kmExtra() < mejor.kmExtra())) {
                     mejor = new Desvio(ruta, pedido, cedido, k, plan.kmExtra(), costo(ruta, plan.kmExtra()));
@@ -148,8 +153,16 @@ public final class DesvioRutas {
             editada.remove(j);
         }
         editada.add(d.posicion(), d.pedido());
-        Plan plan = simular(ruta, pendientes, base, editada, Math.min(d.posicion(), j), red, ahora, limiteRetorno);
+        Salida salida = salida(ruta, red, ahora);
+        Plan plan = salida == null ? null
+                : simular(ruta, salida, pendientes, base, editada, Math.min(d.posicion(), j), red, limiteRetorno);
         if (plan == null) throw new IllegalStateException("El desvío ya no es factible");
+        // Cambió el destino hacia el que ya viajaba: gira en la siguiente esquina de su calle
+        if (salida.enCamino() && plan.primeraCambiada() == 0) {
+            ruta.setDesvioX(salida.punto().getPosX());
+            ruta.setDesvioY(salida.punto().getPosY());
+            ruta.setDesvioHora(salida.hora());
+        }
 
         // Reutiliza las paradas que siguen y crea la del pedido nuevo
         java.util.Map<Pedido, ParadaRuta> porPedido = new java.util.IdentityHashMap<>();
@@ -184,31 +197,52 @@ public final class DesvioRutas {
         return r;
     }
 
-    /** Instante desde el que la unidad sale hacia la primera parada pendiente (fin del servicio anterior o salida del almacén). */
-    private static LocalDateTime inicioTramo(Ruta ruta) {
+    /**
+     * Desde dónde y cuándo puede la unidad tomar un camino nuevo.
+     *
+     * @param enCamino            ya salió hacia su primera parada pendiente
+     * @param puedeCambiarDestino false si está a punto de llegar: ese destino ya no se cambia
+     */
+    private record Salida(Ubicacion punto, LocalDateTime hora, boolean enCamino, boolean puedeCambiarDestino) {
+    }
+
+    private static Salida salida(Ruta ruta, RedVial red, LocalDateTime ahora) {
+        // Inicio del tramo actual: salida del almacén, fin del servicio anterior o el último giro
         LocalDateTime t = ruta.inicioEntregas();
+        Ubicacion punto = ruta.origenEntregas();
         for (ParadaRuta p : ruta.getParadas()) {
             if (p.isEntregada() && p.getHoraEstimadaLlegada() != null) {
                 LocalDateTime fin = p.getHoraEstimadaLlegada().plusMinutes(p.getTiempoServicioMin());
                 if (t == null || fin.isAfter(t)) t = fin;
+                if (p.getPedido() != null && p.getPedido().getDestino() != null) punto = p.getPedido().getDestino();
             }
         }
-        return t;
-    }
-
-    /** Punto desde el que sale hacia la primera parada pendiente. */
-    private static Ubicacion puntoInicio(Ruta ruta) {
-        Ubicacion u = ruta.origenEntregas();
-        for (ParadaRuta p : ruta.getParadas()) {
-            if (p.isEntregada() && p.getPedido() != null && p.getPedido().getDestino() != null) u = p.getPedido().getDestino();
+        if (ruta.desvioVigente() && t != null && ruta.getDesvioHora().isAfter(t)) {
+            t = ruta.getDesvioHora();
+            punto = ruta.puntoDesvio();
         }
-        return u;
-    }
+        if (t == null || punto == null) return null;
+        if (ahora.isBefore(t)) return new Salida(punto, t, false, true);
 
-    /** true si la unidad ya viaja hacia su primera parada pendiente: no se le cambia ese destino. */
-    private static boolean enMovimiento(Ruta ruta, LocalDateTime ahora) {
-        LocalDateTime inicio = inicioTramo(ruta);
-        return inicio == null || !ahora.isBefore(inicio);
+        List<ParadaRuta> pendientes = pendientes(ruta);
+        if (pendientes.isEmpty()) return null;
+        ParadaRuta siguiente = pendientes.get(0);
+        LocalDateTime llegada = siguiente.getHoraEstimadaLlegada();
+        Ubicacion destino = siguiente.getPedido().getDestino();
+        if (llegada != null && destino != null && llegada.isAfter(t)) {
+            // Va por la calle: se ubica en el camino según el tiempo transcurrido y gira en la próxima esquina
+            var nodos = red.caminoMinimoNodos(punto, destino, t);
+            if (nodos.size() >= 2) {
+                double total = java.time.Duration.between(t, llegada).getSeconds();
+                double hecho = java.time.Duration.between(t, ahora).getSeconds();
+                int i = (int) Math.ceil(Math.max(0, hecho / total) * (nodos.size() - 1));
+                if (i < nodos.size() - 1) {
+                    LocalDateTime hora = t.plusSeconds(Math.round(total * i / (nodos.size() - 1)));
+                    return new Salida(nodos.get(i).aUbicacion(), hora, true, true);
+                }
+            }
+        }
+        return new Salida(punto, t, true, false);
     }
 
     private static double costo(Ruta ruta, double km) {
@@ -220,15 +254,13 @@ public final class DesvioRutas {
      * {@code primeraCambiada} conservan su hora; desde ahí se recalcula cada llegada. null si alguna parada
      * pasaría de su plazo, el camino está bloqueado, o la unidad no volvería a tiempo a comer.
      */
-    private static Plan simular(Ruta ruta, List<ParadaRuta> pendientes, List<Pedido> base, List<Pedido> editada,
-                                int primeraCambiada, RedVial red, LocalDateTime ahora,
+    private static Plan simular(Ruta ruta, Salida salida, List<ParadaRuta> pendientes, List<Pedido> base,
+                                List<Pedido> editada, int primeraCambiada, RedVial red,
                                 Function<Ruta, LocalDateTime> limiteRetorno) {
         double velocidad = ruta.getUnidadTransporte().getTipo().getVelocidadPromedioKmH() > 0
                 ? ruta.getUnidadTransporte().getTipo().getVelocidadPromedioKmH() : 40.0;
-        Ubicacion pos = puntoInicio(ruta);
-        LocalDateTime t = inicioTramo(ruta);
-        if (pos == null || t == null) return null;
-        LocalDateTime inicioTramo = t;
+        Ubicacion pos = salida.punto();
+        LocalDateTime t = salida.hora();
 
         List<LocalDateTime> llegadas = new ArrayList<>();
         int c = Math.min(primeraCambiada, editada.size());
@@ -255,8 +287,8 @@ public final class DesvioRutas {
 
         // Regreso al almacén (el conductor debe poder comer)
         Ubicacion almacen = ruta.getAlmacenOrigen() != null ? ruta.getAlmacenOrigen().getUbicacion() : null;
-        double kmNuevo = kmRecorrido(ruta, editada, red, inicioTramo, velocidad, almacen);
-        double kmBase = kmRecorrido(ruta, base, red, inicioTramo, velocidad, almacen);
+        double kmNuevo = kmRecorrido(salida, editada, red, almacen);
+        double kmBase = kmRecorrido(salida, base, red, almacen);
         if (kmNuevo >= Double.MAX_VALUE || kmBase >= Double.MAX_VALUE) return null;
         LocalDateTime limite = limiteRetorno != null ? limiteRetorno.apply(ruta) : null;
         if (limite != null && almacen != null) {
@@ -269,9 +301,9 @@ public final class DesvioRutas {
     }
 
     /** Km del recorrido pendiente (tramos entre paradas más el regreso al almacén). */
-    private static double kmRecorrido(Ruta ruta, List<Pedido> paradas, RedVial red, LocalDateTime t0,
-                                      double velocidad, Ubicacion almacen) {
-        Ubicacion pos = puntoInicio(ruta);
+    private static double kmRecorrido(Salida salida, List<Pedido> paradas, RedVial red, Ubicacion almacen) {
+        Ubicacion pos = salida.punto();
+        LocalDateTime t0 = salida.hora();
         double km = 0;
         for (Pedido p : paradas) {
             double d = red.distanciaMinima(pos, p.getDestino(), t0);
