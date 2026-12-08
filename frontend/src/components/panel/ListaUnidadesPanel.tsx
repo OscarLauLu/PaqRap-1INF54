@@ -18,6 +18,8 @@ interface ListaUnidadesPanelProps {
   rutas?: RutaInfoBasica[];
   selectedUnidadCodigo: string | null;
   onSelectUnidad: (codigo: string) => void;
+  selectedPedidoCodigo?: string | null;
+  onSelectPedido?: (codigo: string) => void;
   filtroSemaforo?: SemaforoUT;
   onCambiarFiltroSemaforo?: (sem: SemaforoUT) => void;
   reloj?: RelojSimuladoData;
@@ -67,6 +69,8 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
   rutas = [],
   selectedUnidadCodigo,
   onSelectUnidad,
+  selectedPedidoCodigo = null,
+  onSelectPedido,
   filtroSemaforo = 'TODOS',
   onCambiarFiltroSemaforo,
   reloj,
@@ -557,22 +561,35 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                     {listaPedidos.length === 0 ? (
                       <p className="text-gray-400 italic py-1">Sin envíos asignados en este instante.</p>
                     ) : (
-                      listaPedidos.map((ped) => (
-                        <div
-                          key={ped.codigo}
-                          className="flex items-center justify-between bg-white border border-gray-200 rounded px-2 py-1"
-                        >
-                          <div>
-                            <span className="font-bold text-(--color-ink-900) mr-1.5">{ped.codigo}</span>
-                            <span className="text-gray-400 text-[10px]">
-                              Destino ({ped.destino.posX}, {ped.destino.posY})
+                      listaPedidos.map((ped) => {
+                        const esPedSel = selectedPedidoCodigo === ped.codigo;
+                        return (
+                          <button
+                            key={ped.codigo}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectPedido?.(ped.codigo);
+                            }}
+                            title="Clic para resaltar este pedido en el mapa"
+                            className={`w-full flex items-center justify-between rounded border px-2 py-1 text-left cursor-pointer transition-colors ${
+                              esPedSel
+                                ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
+                                : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
+                            }`}
+                          >
+                            <div>
+                              <span className="font-bold text-(--color-ink-900) mr-1.5">{ped.codigo}</span>
+                              <span className="text-gray-400 text-[10px]">
+                                Destino ({ped.destino.posX}, {ped.destino.posY})
+                              </span>
+                            </div>
+                            <span className="font-semibold text-(--color-brand-500)">
+                              {ped.cantidad} {ped.cantidad === 1 ? 'paquete' : 'paquetes'}
                             </span>
-                          </div>
-                          <span className="font-semibold text-(--color-brand-500)">
-                            {ped.cantidad} {ped.cantidad === 1 ? 'paquete' : 'paquetes'}
-                          </span>
-                        </div>
-                      ))
+                          </button>
+                        );
+                      })
                     )}
 
                     {/* Tiempo que le tomó cada entrega ya realizada */}
@@ -584,12 +601,26 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                       {entregasHechas.length === 0 ? (
                         <p className="text-gray-400 italic py-0.5">Aún no entrega pedidos.</p>
                       ) : (
-                        entregasHechas.map((t) => (
-                          <div key={t.pedido} className="flex items-center justify-between px-2 py-0.5">
-                            <span className="font-semibold text-(--color-ink-900)">{t.pedido}</span>
-                            <span className="font-bold text-green-700">{formatMinutos(t.minutos)}</span>
-                          </div>
-                        ))
+                        entregasHechas.map((t) => {
+                          const esPedSel = selectedPedidoCodigo === t.pedido;
+                          return (
+                            <button
+                              key={t.pedido}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectPedido?.(t.pedido);
+                              }}
+                              title="Clic para ubicar este pedido en el mapa"
+                              className={`w-full flex items-center justify-between rounded px-2 py-0.5 text-left cursor-pointer transition-colors ${
+                                esPedSel ? 'bg-(--color-brand-50) ring-1 ring-(--color-brand-500)' : 'hover:bg-white'
+                              }`}
+                            >
+                              <span className="font-semibold text-(--color-ink-900)">{t.pedido}</span>
+                              <span className="font-bold text-green-700">{formatMinutos(t.minutos)}</span>
+                            </button>
+                          );
+                        })
                       )}
                     </div>
                   </div>

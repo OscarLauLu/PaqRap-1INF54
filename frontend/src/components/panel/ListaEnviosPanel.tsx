@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, ChevronDown, ChevronRight, MapPin, Package, Search, Truck } from 'lucide-react';
 import type { Pedido } from '../../types';
 import { rutasApi, type RutaApi } from '../../api/rutasApi';
@@ -33,6 +33,31 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
   const [busqueda, setBusqueda] = useState('');
   const [expandido, setExpandido] = useState<string | null>(null);
   const [vista, setVista] = useState<'pendientes' | 'entregados' | 'todos'>('pendientes');
+  const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pedidosRef = useRef(pedidos);
+  pedidosRef.current = pedidos;
+  const vistaRef = useRef(vista);
+  vistaRef.current = vista;
+
+  // Auto-scroll (y ajuste de pestaña) solo cuando cambia el pedido seleccionado
+  useEffect(() => {
+    if (!selectedPedidoCodigo) return;
+    const ped = pedidosRef.current.find((p) => p.codigo === selectedPedidoCodigo);
+    let cambioTab = false;
+    if (ped) {
+      if (ped.estado === 'ENTREGADO' && vistaRef.current === 'pendientes') {
+        setVista('entregados');
+        cambioTab = true;
+      } else if (ped.estado !== 'ENTREGADO' && vistaRef.current === 'entregados') {
+        setVista('pendientes');
+        cambioTab = true;
+      }
+    }
+    const timer = window.setTimeout(() => {
+      itemRefs.current.get(selectedPedidoCodigo)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, cambioTab ? 40 : 0);
+    return () => window.clearTimeout(timer);
+  }, [selectedPedidoCodigo]);
 
   useEffect(() => {
     if (rutasProp && rutasProp.length > 0) return;
@@ -163,6 +188,10 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
             return (
               <div
                 key={ped.codigo}
+                ref={(el) => {
+                  if (el) itemRefs.current.set(ped.codigo, el);
+                  else itemRefs.current.delete(ped.codigo);
+                }}
                 className={`rounded-lg border transition-all ${
                   esSeleccionado
                     ? 'border-brand-500 bg-brand-50/70 shadow-xs ring-1 ring-brand-500'
