@@ -16,12 +16,15 @@ import static org.junit.jupiter.api.Assertions.*;
 class CargaDatosPorFechaTest {
 
     @Test
-    void existenArchivosDeVentasYBloqueosDeEnero2026aDiciembre2028() {
+    void existenVentasHasta2030YBloqueosHasta2028() {
         for (YearMonth mes = YearMonth.of(2026, 1); !mes.isAfter(YearMonth.of(2028, 12)); mes = mes.plusMonths(1)) {
             assertTrue(DirectorioDatos.archivoVentas(mes).isPresent(), "falta ventas de " + mes);
             assertTrue(DirectorioDatos.archivoBloqueos(mes).isPresent(), "falta bloqueos de " + mes);
         }
-        assertTrue(DirectorioDatos.archivoVentas(YearMonth.of(2029, 1)).isEmpty());
+        for (YearMonth mes = YearMonth.of(2029, 1); !mes.isAfter(YearMonth.of(2030, 12)); mes = mes.plusMonths(1)) {
+            assertTrue(DirectorioDatos.archivoVentas(mes).isPresent(), "falta ventas de " + mes);
+        }
+        assertTrue(DirectorioDatos.archivoVentas(YearMonth.of(2031, 1)).isEmpty());
     }
 
     @Test
@@ -29,8 +32,8 @@ class CargaDatosPorFechaTest {
         SimulacionSession sesion = nuevaSesion();
         sesion.cargarDatosHasta(YearMonth.of(2026, 10));
 
-        // ventas.202610 tiene 5,000 líneas; un pedido de más de 24 u se divide, así que hay al menos 5,000
-        assertTrue(sesion.getPedidosProgramados().size() >= 5000);
+        // ventas.202610 tiene 2,229 líneas; un pedido de más de 24 u se divide, así que hay al menos esas
+        assertTrue(sesion.getPedidosProgramados().size() >= 2229);
         assertEquals(Set.of(YearMonth.of(2026, 10)), mesesDeRegistro(sesion));
         assertFalse(sesion.getBloqueosProgramados().isEmpty());
         assertEquals(YearMonth.of(2026, 10), sesion.getUltimoMesCargado());
@@ -56,8 +59,8 @@ class CargaDatosPorFechaTest {
     void febreroTienePedidosConFechasValidasDeFebrero() {
         SimulacionSession sesion = nuevaSesion();
         sesion.cargarDatosHasta(YearMonth.of(2026, 2));
-        // ventas.202602 tiene 953 líneas
-        assertTrue(sesion.getPedidosProgramados().size() >= 953);
+        // ventas.202602 tiene 390 líneas
+        assertTrue(sesion.getPedidosProgramados().size() >= 390);
         assertEquals(Set.of(YearMonth.of(2026, 2)), mesesDeRegistro(sesion));
     }
 

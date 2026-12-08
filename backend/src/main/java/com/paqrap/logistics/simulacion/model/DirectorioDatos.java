@@ -7,8 +7,8 @@ import java.util.Optional;
 /**
  * Ubica los archivos mensuales oficiales del caso dentro de la carpeta {@code datos}:
  * <ul>
- *   <li>Pedidos (FAQ 8): {@code ventas.v20260909/ventas.aaaamm.txt}, enero 2026 a diciembre 2028.</li>
- *   <li>Bloqueos (FAQ 7): {@code bloqueos/bloqueo.aamm.txt}, mismos meses.</li>
+ *   <li>Pedidos (FAQ 8): {@code ventas.v20260909/ventas.aaaamm.txt}, enero 2026 a diciembre 2030.</li>
+ *   <li>Bloqueos (FAQ 7): {@code bloqueos/bloqueo.aamm.txt}, enero 2026 a diciembre 2028.</li>
  * </ul>
  * Reemplaza las rutas fijas a septiembre 2026: el archivo se elige según el mes simulado.
  */
