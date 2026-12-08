@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Almacen, BloqueoVial, Pedido, Ubicacion, UnidadTransporte } from '../../types';
-import { Expand, Gauge, Info, Maximize2, Minus, Plus, Shrink, X } from 'lucide-react';
+import { Expand, Gauge, Info, Maximize2, Minus, PackagePlus, Plus, Shrink, X } from 'lucide-react';
 import { usePersistente } from '../../hooks/usePersistente';
 import { LeyendaMapa } from './LeyendaMapa';
 import { Bodega, PinPedido, VehiculoRealista } from './IconosMapa';
@@ -67,6 +67,13 @@ interface MapaOperacionesProps {
     flota: { pct: number; color: string; detalle?: string };
     almacenes: { pct: number; color: string; detalle?: string };
   };
+  /** En operación diaria: botón de acceso directo para abrir el formulario de agregar pedido */
+  onAbrirAgregarPedido?: () => void;
+  agregarPedidoAbierto?: boolean;
+  /** Modo de selección de coordenada haciendo clic en el mapa para un nuevo pedido */
+  eligiendoUbicacion?: boolean;
+  onElegirUbicacion?: (ubic: Ubicacion) => void;
+  onCancelarElegirUbicacion?: () => void;
 }
 
 /** Extrae los pares "x,y" de un texto como "(30,15) → (35,15)" o "30,15,35,15". */
@@ -272,6 +279,11 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
   averias = [],
   ocupacionGlobal,
   mostrarPorAtender = false,
+  onAbrirAgregarPedido,
+  agregarPedidoAbierto = false,
+  eligiendoUbicacion = false,
+  onElegirUbicacion,
+  onCancelarElegirUbicacion,
 }) => {
   const [showLeyenda, setShowLeyenda] = useState(false);
   // Ocupación global: oculta por defecto para no tapar los pedidos de la esquina; el operador la abre con su botón
@@ -851,13 +863,17 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPedidoCodigo, selectedUnidadCodigo, selectedAlmacenCodigo]);
 
-  // Esc cierra el popup
+  // Esc cierra el popup o cancela el modo "elegir ubicación en el mapa"
   useEffect(() => {
-    if (!hayResaltado) return;
-    const alTeclear = (e: KeyboardEvent) => { if (e.key === 'Escape') limpiarRef.current(); };
+    if (!hayResaltado && !eligiendoUbicacion) return;
+    const alTeclear = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (eligiendoUbicacion) onCancelarElegirUbicacion?.();
+      else limpiarRef.current();
+    };
     window.addEventListener('keydown', alTeclear);
     return () => window.removeEventListener('keydown', alTeclear);
-  }, [hayResaltado]);
+  }, [hayResaltado, eligiendoUbicacion, onCancelarElegirUbicacion]);
 
   // Si el vehículo seleccionado está en el almacén y no está en ruta, cerrar el popup
   useEffect(() => {
@@ -1090,13 +1106,31 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
     <div ref={contenedorRef} className="relative w-full h-full min-h-[480px] bg-[#f8fafc] rounded-xl border border-gray-200 overflow-hidden">
       <svg
         ref={svgRef}
-        className={`w-full h-full bg-[#f8fafc] touch-none ${arrastrando ? 'cursor-grabbing' : 'cursor-grab'}`}
+        className={`w-full h-full bg-[#f8fafc] touch-none ${
+          arrastrando ? 'cursor-grabbing' : eligiendoUbicacion ? 'cursor-crosshair' : 'cursor-grab'
+        }`}
         viewBox={viewBox}
         preserveAspectRatio="xMidYMid slice"
         onPointerDown={alPresionar}
         onPointerMove={alMover}
         onPointerUp={alSoltar}
         onPointerLeave={alSoltar}
+        onClickCapture={(e) => {
+          if (!eligiendoUbicacion || !onElegirUbicacion) return;
+          e.stopPropagation();
+          if (huboArrastre.current) return;
+          const svg = svgRef.current;
+          const ctm = svg?.getScreenCTM();
+          if (!svg || !ctm) return;
+          const pt = svg.createSVGPoint();
+          pt.x = e.clientX;
+          pt.y = e.clientY;
+          const local = pt.matrixTransform(ctm.inverse());
+          onElegirUbicacion({
+            posX: Math.round(limitar(local.x, 0, 70)),
+            posY: Math.round(limitar(50 - local.y, 0, 50)),
+          });
+        }}
         onClick={() => { if (!huboArrastre.current) limpiarSeleccion(); }}
       >
         {/* Sombra suave para que pines, vehículos y almacenes resalten sobre la cuadrícula */}
@@ -1585,6 +1619,41 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
             </div>
           )}
         </>
+      )}
+
+      {/* Acceso rápido en Operación día a día para abrir la pestaña de agregación de pedidos */}
+      {onAbrirAgregarPedido && (
+        <button
+          type="button"
+          onClick={onAbrirAgregarPedido}
+          title="Abrir formulario para agregar un nuevo pedido"
+          aria-expanded={agregarPedidoAbierto}
+          className={`absolute top-3 ${ocupacionGlobal ? 'left-13' : 'left-3'} z-10 inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
+            agregarPedidoAbierto
+              ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
+              : 'bg-white/95 hover:bg-white text-(--color-brand-600) border-(--color-brand-500)/40'
+          }`}
+        >
+          <PackagePlus className="w-3.5 h-3.5" />
+          Agregar pedido
+        </button>
+      )}
+
+      {/* Aviso flotante cuando el operador está eligiendo la coordenada de un pedido en el mapa */}
+      {eligiendoUbicacion && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-full border border-(--color-brand-500) bg-white/95 px-3.5 py-1.5 shadow-md text-xs font-semibold text-(--color-ink-900)">
+          <span className="w-2 h-2 rounded-full bg-(--color-brand-500) animate-pulse" aria-hidden="true" />
+          <span>Haz clic en el mapa para fijar el destino</span>
+          {onCancelarElegirUbicacion && (
+            <button
+              type="button"
+              onClick={onCancelarElegirUbicacion}
+              className="ml-1 rounded-full bg-gray-100 hover:bg-gray-200 px-2 py-0.5 text-[11px] font-bold text-gray-600"
+            >
+              Cancelar
+            </button>
+          )}
+        </div>
       )}
 
       {/* Rosa de los vientos (Norte), a la derecha para que siga visible al abrir el panel */}
