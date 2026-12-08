@@ -1,13 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Bodega } from '../mapa/IconosMapa';
 import type { Almacen, Pedido, RelojSimuladoData } from '../../types';
-import { nivelSemaforoAlmacen } from '../../hooks/filtros';
-import { ChevronDown, ChevronRight, Clock, Infinity as InfinityIcon, Package, Send, Truck } from 'lucide-react';
+import type { RutaApi } from '../../api/rutasApi';
+import { nivelSemaforoAlmacen, type SemaforoAlmacen } from '../../hooks/filtros';
+import { parsearFechaLocal } from '../../utils/fechaLocal';
+import { ChevronDown, ChevronRight, Infinity as InfinityIcon } from 'lucide-react';
 
 interface ListaAlmacenesPanelProps {
   almacenes: Almacen[];
   pedidos: Pedido[];
+  rutas?: RutaApi[];
   reloj?: RelojSimuladoData;
+  filtroSemaforo?: SemaforoAlmacen;
   selectedAlmacenCodigo: string | null;
   onSelectAlmacen: (codigo: string) => void;
   selectedPedidoCodigo?: string | null;
@@ -35,7 +39,9 @@ type PestañaAlmacen = 'transito' | 'proximas4h' | 'ultimas4h';
 export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
   almacenes,
   pedidos,
+  rutas = [],
   reloj,
+  filtroSemaforo = 'TODOS',
   selectedAlmacenCodigo,
   onSelectAlmacen,
   selectedPedidoCodigo = null,
@@ -43,9 +49,16 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
 }) => {
   const [expandido, setExpandido] = useState<string | null>(null);
   const [pestana, setPestana] = useState<Record<string, PestañaAlmacen>>({});
+  const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
-  // Asignación de pedidos y filtros temporales relativos al almacén más cercano
-  // En PaqRap, los almacenes abastecen a la ciudad según cercanía o recarga
+  // Auto-scroll al seleccionar un almacén desde el mapa (F05)
+  useEffect(() => {
+    if (!selectedAlmacenCodigo) return;
+    itemRefs.current.get(selectedAlmacenCodigo)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [selectedAlmacenCodigo]);
+
+  // Agrupa envíos por almacén usando el origen real de la ruta (almacenOrigenCodigo)
+  // y filtra con el reloj simulado: en camino (E20), por salir en las próx. 4h (E21) y entregados en las últimas 4h (E22).
   const pedidosPorAlmacen = useMemo(() => {
     const mapa = new Map<
       string,
@@ -58,33 +71,86 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
 
     if (almacenes.length === 0) return mapa;
 
-    // Asignar cada pedido al almacén más cercano (distancia Manhattan)
-    pedidos.forEach((p) => {
-      let mejorDist = Infinity;
-      let mejorAlm = almacenes[0]?.codigo;
-
-      almacenes.forEach((alm) => {
-        const d = Math.abs(alm.ubicacion.posX - p.destino.posX) + Math.abs(alm.ubicacion.posY - p.destino.posY);
-        if (d < mejorDist) {
-          mejorDist = d;
-          mejorAlm = alm.codigo;
+    const infoRutaPorPedido = new Map<
+      string,
+      { almacenCodigo: string; salidaMs: number | null; llegadaMs: number | null }
+    >();
+    rutas.forEach((r) => {
+      if (!r.almacenOrigenCodigo) return;
+      const salidaMs = parsearFechaLocal(r.fechaHoraGeneracion);
+      (r.paradas || []).forEach((par) => {
+        if (!par.codigoPedido) return;
+        const llegadaMs = parsearFechaLocal(par.horaEstimadaLlegada);
+        const prev = infoRutaPorPedido.get(par.codigoPedido);
+        if (!prev || (salidaMs ?? 0) >= (prev.salidaMs ?? 0)) {
+          infoRutaPorPedido.set(par.codigoPedido, {
+            almacenCodigo: r.almacenOrigenCodigo!,
+            salidaMs,
+            llegadaMs,
+          });
         }
       });
+    });
 
-      const entry = mapa.get(mejorAlm);
+    const ahoraMs = parsearFechaLocal(reloj?.instanteActual);
+    const CUATRO_HORAS_MS = 4 * 60 * 60 * 1000;
+
+    pedidos.forEach((p) => {
+      const infoRuta = infoRutaPorPedido.get(p.codigo);
+      let almCodigo = infoRuta?.almacenCodigo;
+
+      // Fallback solo para pedidos REGISTRADO sin ruta asignada todavía: almacén más cercano con stock
+      if (!almCodigo || !mapa.has(almCodigo)) {
+        let mejorDist = Infinity;
+        almCodigo = almacenes[0]?.codigo;
+        almacenes.forEach((alm) => {
+          const sinStock = alm.tipo !== 'CENTRAL' && (alm.stockActual ?? 0) < (p.cantidad || 1);
+          if (sinStock) return;
+          const d = Math.abs(alm.ubicacion.posX - p.destino.posX) + Math.abs(alm.ubicacion.posY - p.destino.posY);
+          if (d < mejorDist) {
+            mejorDist = d;
+            almCodigo = alm.codigo;
+          }
+        });
+      }
+
+      const entry = mapa.get(almCodigo);
       if (!entry) return;
 
       if (p.estado === 'EN_RUTA') {
         entry.enTransito.push(p);
       } else if (p.estado === 'PLANIFICADO' || p.estado === 'REGISTRADO') {
-        entry.proximas4h.push(p);
+        if (ahoraMs === null) {
+          entry.proximas4h.push(p);
+        } else if (infoRuta?.salidaMs !== null && infoRuta?.salidaMs !== undefined) {
+          if (infoRuta.salidaMs >= ahoraMs - 5 * 60 * 1000 && infoRuta.salidaMs <= ahoraMs + CUATRO_HORAS_MS) {
+            entry.proximas4h.push(p);
+          }
+        } else {
+          entry.proximas4h.push(p);
+        }
       } else if (p.estado === 'ENTREGADO') {
-        entry.ultimas4h.push(p);
+        if (ahoraMs === null) {
+          entry.ultimas4h.push(p);
+        } else {
+          const entregaMs = infoRuta?.llegadaMs ?? null;
+          if (entregaMs !== null && entregaMs <= ahoraMs && ahoraMs - entregaMs <= CUATRO_HORAS_MS) {
+            entry.ultimas4h.push(p);
+          }
+        }
       }
     });
 
     return mapa;
-  }, [almacenes, pedidos]);
+  }, [almacenes, pedidos, rutas, reloj?.instanteActual]);
+
+  const almacenesVisibles = useMemo(
+    () =>
+      !filtroSemaforo || filtroSemaforo === 'TODOS'
+        ? almacenes
+        : almacenes.filter((a) => nivelSemaforoAlmacen(a) === filtroSemaforo),
+    [almacenes, filtroSemaforo],
+  );
 
   return (
     <div className="space-y-2">
@@ -93,7 +159,10 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
       </div>
 
       <div className="space-y-2">
-        {almacenes.map((alm) => {
+        {almacenesVisibles.length === 0 ? (
+          <p className="text-center text-xs text-gray-400 py-3">No hay almacenes con este filtro.</p>
+        ) : (
+        almacenesVisibles.map((alm) => {
           const d = datosAlmacen(alm);
           const isCentral = alm.tipo === 'CENTRAL';
           const cap = alm.capacidadMaxima || 1000;
@@ -106,10 +175,17 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
           const subPestana = pestana[alm.codigo] ?? 'transito';
 
           const detalle = pedidosPorAlmacen.get(alm.codigo) ?? { enTransito: [], proximas4h: [], ultimas4h: [] };
+          const paqTransito = detalle.enTransito.reduce((s, p) => s + (p.cantidad || 0), 0);
+          const paqProx = detalle.proximas4h.reduce((s, p) => s + (p.cantidad || 0), 0);
+          const paqUlt = detalle.ultimas4h.reduce((s, p) => s + (p.cantidad || 0), 0);
 
           return (
             <div
               key={alm.codigo}
+              ref={(el) => {
+                if (el) itemRefs.current.set(alm.codigo, el);
+                else itemRefs.current.delete(alm.codigo);
+              }}
               className={`rounded-lg border transition-all text-xs ${
                 esSeleccionado
                   ? 'border-(--color-brand-500) bg-(--color-brand-50)/70 shadow-xs ring-1 ring-(--color-brand-500)'
@@ -183,35 +259,38 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => setPestana((prev) => ({ ...prev, [alm.codigo]: 'transito' }))}
+                      title={`${detalle.enTransito.length} envíos · ${paqTransito} paquetes`}
                       className={`flex-1 py-1 rounded transition-colors ${
                         subPestana === 'transito'
                           ? 'bg-(--color-brand-500) text-white'
                           : 'text-gray-600 hover:bg-gray-200'
                       }`}
                     >
-                      En camino ({detalle.enTransito.length})
+                      En camino ({detalle.enTransito.length} · {paqTransito}u)
                     </button>
                     <button
                       type="button"
                       onClick={() => setPestana((prev) => ({ ...prev, [alm.codigo]: 'proximas4h' }))}
+                      title={`${detalle.proximas4h.length} envíos · ${paqProx} paquetes`}
                       className={`flex-1 py-1 rounded transition-colors ${
                         subPestana === 'proximas4h'
                           ? 'bg-(--color-brand-500) text-white'
                           : 'text-gray-600 hover:bg-gray-200'
                       }`}
                     >
-                      Próx. 4h ({detalle.proximas4h.length})
+                      Próx. 4h ({detalle.proximas4h.length} · {paqProx}u)
                     </button>
                     <button
                       type="button"
                       onClick={() => setPestana((prev) => ({ ...prev, [alm.codigo]: 'ultimas4h' }))}
+                      title={`${detalle.ultimas4h.length} envíos · ${paqUlt} paquetes`}
                       className={`flex-1 py-1 rounded transition-colors ${
                         subPestana === 'ultimas4h'
                           ? 'bg-(--color-brand-500) text-white'
                           : 'text-gray-600 hover:bg-gray-200'
                       }`}
                     >
-                      Últimas 4h ({detalle.ultimas4h.length})
+                      Últ. 4h ({detalle.ultimas4h.length} · {paqUlt}u)
                     </button>
                   </div>
 
@@ -251,7 +330,7 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                       detalle.proximas4h.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">Sin despachos programados en las próx. 4h.</p>
                       ) : (
-                        detalle.proximas4h.slice(0, 10).map((p) => {
+                        detalle.proximas4h.map((p) => {
                           const esPedSel = selectedPedidoCodigo === p.codigo;
                           return (
                             <button
@@ -281,7 +360,7 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                       detalle.ultimas4h.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">Sin entregas registradas en las últimas 4h.</p>
                       ) : (
-                        detalle.ultimas4h.slice(0, 10).map((p) => {
+                        detalle.ultimas4h.map((p) => {
                           const esPedSel = selectedPedidoCodigo === p.codigo;
                           return (
                             <button
@@ -311,7 +390,8 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
               )}
             </div>
           );
-        })}
+        })
+        )}
       </div>
     </div>
   );

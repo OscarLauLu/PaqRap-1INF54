@@ -268,6 +268,23 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     }, 60);
     return () => window.clearTimeout(t);
   }, [solicitudAbrirPedido]);
+
+  // Vinculación bi-direccional mapa -> panel (F01 y F05): al seleccionar una UT o almacén en el mapa,
+  // expande automáticamente su tarjeta para mostrar el elemento resaltado en la lista.
+  useEffect(() => {
+    if (!selectedUnidadCodigo || selectedPedidoCodigo) return;
+    setAbiertas((prev) => (prev.has('vehiculos') ? prev : new Set(prev).add('vehiculos')));
+  }, [selectedUnidadCodigo, selectedPedidoCodigo]);
+
+  useEffect(() => {
+    if (!selectedAlmacenCodigo) return;
+    setAbiertas((prev) => (prev.has('almacenes') ? prev : new Set(prev).add('almacenes')));
+  }, [selectedAlmacenCodigo]);
+
+  useEffect(() => {
+    if (!selectedPedidoCodigo) return;
+    setAbiertas((prev) => (prev.has('envios') ? prev : new Set(prev).add('envios')));
+  }, [selectedPedidoCodigo]);
   const [filtrosLocal, setFiltrosLocal] = useState<FiltrosPanel>(FILTROS_VACIOS);
   const filtros = filtrosProp ?? filtrosLocal;
   const setFiltros = (f: FiltrosPanel) => (onCambiarFiltros ? onCambiarFiltros(f) : setFiltrosLocal(f));
@@ -826,6 +843,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               unidades={unidades}
               pedidos={pedidos}
               rutas={rutas}
+              rutasDetalle={rutasDetalle}
               selectedUnidadCodigo={selectedUnidadCodigo}
               onSelectUnidad={onSelectUnidad}
               selectedPedidoCodigo={selectedPedidoCodigo}
@@ -843,7 +861,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         <ListaAlmacenesPanel
           almacenes={almacenes}
           pedidos={pedidos}
+          rutas={rutasDetalle}
           reloj={reloj}
+          filtroSemaforo={filtros.semaforoAlmacen}
           selectedAlmacenCodigo={selectedAlmacenCodigo}
           onSelectAlmacen={onSelectAlmacen}
           selectedPedidoCodigo={selectedPedidoCodigo}

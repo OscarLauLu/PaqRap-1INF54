@@ -11,7 +11,7 @@ interface Props {
 
 const dos = (n: number) => String(n).padStart(2, '0');
 const HORAS = Array.from({ length: 12 }, (_, i) => i + 1);
-const MINUTOS = Array.from({ length: 12 }, (_, i) => i * 5);
+const MINUTOS = Array.from({ length: 60 }, (_, i) => i);
 /** Alto ideal del panel (19 rem) y margen contra los bordes de la ventana */
 const ALTO_PANEL = 304;
 const MARGEN = 8;
@@ -121,7 +121,7 @@ export const SelectorHora: React.FC<Props> = ({ value, onChange, ariaLabel = 'Ho
     if (abierto) return;
     if (value) {
       const s = separar(value);
-      setBorrador({ ...s, min: Math.min(55, Math.round(s.min / 5) * 5) });
+      setBorrador(s);
     } else {
       setBorrador({ h12: 8, min: 0, pm: false });
     }

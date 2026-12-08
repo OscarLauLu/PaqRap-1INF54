@@ -16,6 +16,7 @@ interface ListaUnidadesPanelProps {
   unidades: UnidadTransporte[];
   pedidos: Pedido[];
   rutas?: RutaInfoBasica[];
+  rutasDetalle?: RutaApi[];
   selectedUnidadCodigo: string | null;
   onSelectUnidad: (codigo: string) => void;
   selectedPedidoCodigo?: string | null;
@@ -67,6 +68,7 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
   unidades,
   pedidos,
   rutas = [],
+  rutasDetalle,
   selectedUnidadCodigo,
   onSelectUnidad,
   selectedPedidoCodigo = null,
@@ -103,16 +105,29 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
     return map;
   }, [pedidos]);
 
-  // Mapeo de códigos de pedidos asignados por unidad
-  const pedidosDeUnidad = useMemo(() => {
-    const map = new Map<string, string[]>();
+  // Mapeo de envíos (y cantidad exacta en esta UT) por unidad, incluyendo unidades averiadas (E04/E05)
+  const fuenteRutas = rutasDetalle && rutasDetalle.length > 0 ? rutasDetalle : rutasHorario;
+  const enviosDeUnidad = useMemo(() => {
+    const map = new Map<string, Array<{ codigoPedido: string; cantidadEnUT?: number }>>();
+    fuenteRutas.forEach((r) => {
+      if (r.estado === 'COMPLETADA') return;
+      const pendientes = (r.paradas || [])
+        .filter((p) => !p.entregada && p.codigoPedido)
+        .map((p) => ({ codigoPedido: p.codigoPedido, cantidadEnUT: p.cantidadUnidades }));
+      if (pendientes.length > 0 && !map.has(r.unidadCodigo)) {
+        map.set(r.unidadCodigo, pendientes);
+      }
+    });
     rutas.forEach((r) => {
-      if (r.codigosPedidos && r.codigosPedidos.length > 0) {
-        map.set(r.unidadCodigo, r.codigosPedidos);
+      if (!map.has(r.unidadCodigo) && r.codigosPedidos && r.codigosPedidos.length > 0) {
+        map.set(
+          r.unidadCodigo,
+          r.codigosPedidos.map((c) => ({ codigoPedido: c })),
+        );
       }
     });
     return map;
-  }, [rutas]);
+  }, [fuenteRutas, rutas]);
 
   // Por unidad: horas de salida, llegada a destino, distancias en minutos y tiempos de entrega
   const horarioDeUnidad = useMemo(() => {
@@ -431,11 +446,14 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
             const esSeleccionado = selectedUnidadCodigo === u.codigo;
             const estaExpandido = expandido === u.codigo;
 
-            // Envíos / pedidos asignados a esta unidad
-            const codigosAsignados = pedidosDeUnidad.get(u.codigo) ?? (u.pedidoAsignado ? [u.pedidoAsignado] : []);
-            const listaPedidos = codigosAsignados
-              .map((cod) => pedidosPorCodigo.get(cod))
-              .filter((p): p is Pedido => p !== undefined);
+            // Envíos / pedidos asignados a esta unidad (con cantidad exacta que lleva esta UT)
+            const asignadosUT = enviosDeUnidad.get(u.codigo) ?? (u.pedidoAsignado ? [{ codigoPedido: u.pedidoAsignado }] : []);
+            const listaPedidos = asignadosUT
+              .map((item) => {
+                const ped = pedidosPorCodigo.get(item.codigoPedido);
+                return ped ? { ped, cantidadEnUT: item.cantidadEnUT ?? ped.cantidad } : null;
+              })
+              .filter((x): x is { ped: Pedido; cantidadEnUT: number } => x !== null);
 
             // Hora de salida y tiempos de entrega de esta unidad
             const salidaMs = horarioDeUnidad.salida.get(u.codigo);
@@ -561,7 +579,7 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                     {listaPedidos.length === 0 ? (
                       <p className="text-gray-400 italic py-1">Sin envíos asignados en este instante.</p>
                     ) : (
-                      listaPedidos.map((ped) => {
+                      listaPedidos.map(({ ped, cantidadEnUT }) => {
                         const esPedSel = selectedPedidoCodigo === ped.codigo;
                         return (
                           <button
@@ -585,7 +603,7 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                               </span>
                             </div>
                             <span className="font-semibold text-(--color-brand-500)">
-                              {ped.cantidad} {ped.cantidad === 1 ? 'paquete' : 'paquetes'}
+                              {cantidadEnUT} {cantidadEnUT === 1 ? 'paquete' : 'paquetes'}
                             </span>
                           </button>
                         );

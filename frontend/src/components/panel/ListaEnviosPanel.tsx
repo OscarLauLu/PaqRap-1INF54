@@ -85,9 +85,12 @@ export const ListaEnviosPanel: React.FC<ListaEnviosPanelProps> = ({
     >();
 
     rutas.forEach((r) => {
+      if (r.estado === 'CANCELADA') return;
       (r.paradas || []).forEach((p) => {
         if (!p.codigoPedido) return;
         const lista = mapa.get(p.codigoPedido) ?? [];
+        const yaExiste = lista.some((x) => x.rutaCodigo === r.codigo && x.unidadCodigo === r.unidadCodigo);
+        if (yaExiste) return;
         lista.push({
           rutaCodigo: r.codigo,
           unidadCodigo: r.unidadCodigo,

@@ -134,6 +134,13 @@ export const LeyendaMapa: React.FC<LeyendaMapaProps> = ({ onClose, escenario }) 
           <Item icono={<Vehiculo tipo="Bicicleta" color={COLOR.bici} />} nombre="Bicicleta" detalle="El frente apunta hacia donde avanza (ej. TB01)" />
         </Seccion>
 
+        <Seccion titulo="Semáforo + vacío (ocupación UT y stock almacenes)">
+          <Item icono={<span className="w-3.5 h-3.5 rounded-full bg-[#9CA3AF] border border-white shadow-xs" />} nombre="Vacío (0 %)" detalle="UT sin carga (0 %) o almacén intermedio agotado (0 u)" />
+          <Item icono={<span className="w-3.5 h-3.5 rounded-full bg-[#22C55E] border border-white shadow-xs" />} nombre="Verde" detalle="UT con carga baja (1–50 %) · Almacén con stock óptimo (> 50 %)" />
+          <Item icono={<span className="w-3.5 h-3.5 rounded-full bg-[#F59E0B] border border-white shadow-xs" />} nombre="Ámbar" detalle="UT con carga media (51–85 %) · Almacén con stock medio (16–50 %)" />
+          <Item icono={<span className="w-3.5 h-3.5 rounded-full bg-[#EF4444] border border-white shadow-xs" />} nombre="Rojo" detalle="UT llena (> 85 %) · Almacén con stock crítico (1–15 %)" />
+        </Seccion>
+
 
         <Seccion titulo="Rutas (color de su vehículo)">
           <Item icono={<LineaRuta color={COLOR.auto} />} nombre="Ruta de auto" detalle="Camino que le falta recorrer a un auto, calle por calle" />
