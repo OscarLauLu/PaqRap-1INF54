@@ -10,6 +10,8 @@ interface ListaAlmacenesPanelProps {
   reloj?: RelojSimuladoData;
   selectedAlmacenCodigo: string | null;
   onSelectAlmacen: (codigo: string) => void;
+  selectedPedidoCodigo?: string | null;
+  onSelectPedido?: (codigo: string) => void;
 }
 
 const datosAlmacen = (a: Almacen) => {
@@ -36,6 +38,8 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
   reloj,
   selectedAlmacenCodigo,
   onSelectAlmacen,
+  selectedPedidoCodigo = null,
+  onSelectPedido,
 }) => {
   const [expandido, setExpandido] = useState<string | null>(null);
   const [pestana, setPestana] = useState<Record<string, PestañaAlmacen>>({});
@@ -217,13 +221,29 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                       detalle.enTransito.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">No hay pedidos en tránsito ahora.</p>
                       ) : (
-                        detalle.enTransito.map((p) => (
-                          <div key={p.codigo} className="flex justify-between items-center bg-white px-2 py-1 rounded border border-gray-200">
-                            <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
-                            <span className="text-gray-500 text-[10px]">({p.destino.posX},{p.destino.posY})</span>
-                            <span className="font-semibold text-(--color-brand-500)">{p.cantidad} u</span>
-                          </div>
-                        ))
+                        detalle.enTransito.map((p) => {
+                          const esPedSel = selectedPedidoCodigo === p.codigo;
+                          return (
+                            <button
+                              key={p.codigo}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectPedido?.(p.codigo);
+                              }}
+                              title="Clic para resaltar este pedido en el mapa"
+                              className={`w-full flex justify-between items-center px-2 py-1 rounded border cursor-pointer transition-colors ${
+                                esPedSel
+                                  ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
+                                  : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
+                              }`}
+                            >
+                              <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
+                              <span className="text-gray-500 text-[10px]">({p.destino.posX},{p.destino.posY})</span>
+                              <span className="font-semibold text-(--color-brand-500)">{p.cantidad} u</span>
+                            </button>
+                          );
+                        })
                       )
                     )}
 
@@ -231,13 +251,29 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                       detalle.proximas4h.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">Sin despachos programados en las próx. 4h.</p>
                       ) : (
-                        detalle.proximas4h.slice(0, 10).map((p) => (
-                          <div key={p.codigo} className="flex justify-between items-center bg-white px-2 py-1 rounded border border-gray-200">
-                            <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
-                            <span className="text-gray-500 text-[10px]">Por salir</span>
-                            <span className="font-semibold text-amber-600">{p.cantidad} u</span>
-                          </div>
-                        ))
+                        detalle.proximas4h.slice(0, 10).map((p) => {
+                          const esPedSel = selectedPedidoCodigo === p.codigo;
+                          return (
+                            <button
+                              key={p.codigo}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectPedido?.(p.codigo);
+                              }}
+                              title="Clic para resaltar este pedido en el mapa"
+                              className={`w-full flex justify-between items-center px-2 py-1 rounded border cursor-pointer transition-colors ${
+                                esPedSel
+                                  ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
+                                  : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
+                              }`}
+                            >
+                              <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
+                              <span className="text-gray-500 text-[10px]">Por salir</span>
+                              <span className="font-semibold text-amber-600">{p.cantidad} u</span>
+                            </button>
+                          );
+                        })
                       )
                     )}
 
@@ -245,13 +281,29 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                       detalle.ultimas4h.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">Sin entregas registradas en las últimas 4h.</p>
                       ) : (
-                        detalle.ultimas4h.slice(0, 10).map((p) => (
-                          <div key={p.codigo} className="flex justify-between items-center bg-white px-2 py-1 rounded border border-gray-200">
-                            <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
-                            <span className="text-green-700 text-[10px] font-semibold">Entregado</span>
-                            <span className="font-semibold text-green-700">{p.cantidad} u</span>
-                          </div>
-                        ))
+                        detalle.ultimas4h.slice(0, 10).map((p) => {
+                          const esPedSel = selectedPedidoCodigo === p.codigo;
+                          return (
+                            <button
+                              key={p.codigo}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectPedido?.(p.codigo);
+                              }}
+                              title="Clic para ubicar este pedido en el mapa"
+                              className={`w-full flex justify-between items-center px-2 py-1 rounded border cursor-pointer transition-colors ${
+                                esPedSel
+                                  ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
+                                  : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
+                              }`}
+                            >
+                              <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
+                              <span className="text-green-700 text-[10px] font-semibold">Entregado</span>
+                              <span className="font-semibold text-green-700">{p.cantidad} u</span>
+                            </button>
+                          );
+                        })
                       )
                     )}
                   </div>

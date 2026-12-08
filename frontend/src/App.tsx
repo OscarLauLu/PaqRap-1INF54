@@ -70,6 +70,55 @@ export const App: React.FC = () => {
   const [selectedPedidoCodigo, setSelectedPedidoCodigo] = useState<string | null>(null);
   const [selectedProductoId, setSelectedProductoId] = useState<string | null>(null);
 
+  // Selección coordinada entre mapa y panel: al elegir un elemento se limpia el anterior,
+  // y al volver a hacer clic en el mismo se quita la selección.
+  const seleccionarUnidad = (codigo: string | null) => {
+    if (!codigo || (selectedUnidadCodigo === codigo && !selectedPedidoCodigo)) {
+      setSelectedUnidadCodigo(null);
+      return;
+    }
+    setSelectedUnidadCodigo(codigo);
+    setSelectedAlmacenCodigo(null);
+    setSelectedPedidoCodigo(null);
+    setSelectedProductoId(null);
+  };
+
+  const seleccionarAlmacen = (codigo: string | null) => {
+    if (!codigo || selectedAlmacenCodigo === codigo) {
+      setSelectedAlmacenCodigo(null);
+      return;
+    }
+    setSelectedAlmacenCodigo(codigo);
+    setSelectedUnidadCodigo(null);
+    setSelectedPedidoCodigo(null);
+    setSelectedProductoId(null);
+  };
+
+  const seleccionarPedido = (codigo: string | null) => {
+    if (!codigo || (selectedPedidoCodigo === codigo && !selectedProductoId)) {
+      setSelectedPedidoCodigo(null);
+      setSelectedProductoId(null);
+      return;
+    }
+    setSelectedPedidoCodigo(codigo);
+    setSelectedProductoId(null);
+    setSelectedUnidadCodigo(null);
+    setSelectedAlmacenCodigo(null);
+  };
+
+  const seleccionarProducto = (codPed: string, prodId: string, uCod?: string) => {
+    if (selectedProductoId === prodId) {
+      setSelectedPedidoCodigo(null);
+      setSelectedProductoId(null);
+      setSelectedUnidadCodigo(null);
+      return;
+    }
+    setSelectedPedidoCodigo(codPed);
+    setSelectedProductoId(prodId);
+    setSelectedUnidadCodigo(uCod ?? null);
+    setSelectedAlmacenCodigo(null);
+  };
+
   // Reloj en tiempo real presente y tiempo transcurrido real (reloj de pared)
   const [relojReal, setRelojReal] = useState<Date>(() => new Date());
   const [tiempoInicioReal] = useState<number>(() => Date.now());
@@ -585,11 +634,11 @@ export const App: React.FC = () => {
                       bloqueos={sinDatos ? [] : bloqueos}
                       rutas={sinDatos ? [] : rutasMapa}
                       selectedUnidadCodigo={selectedUnidadCodigo}
-                      onSelectUnidad={setSelectedUnidadCodigo}
+                      onSelectUnidad={seleccionarUnidad}
                       selectedAlmacenCodigo={selectedAlmacenCodigo}
-                      onSelectAlmacen={setSelectedAlmacenCodigo}
+                      onSelectAlmacen={seleccionarAlmacen}
                       selectedPedidoCodigo={selectedPedidoCodigo}
-                      onSelectPedido={setSelectedPedidoCodigo}
+                      onSelectPedido={seleccionarPedido}
                       escenario={NOMBRE_ESCENARIO[escenarioSel]}
                       pausado={estaPausada}
                       reloj={{
@@ -626,14 +675,10 @@ export const App: React.FC = () => {
                       selectedAlmacenCodigo={selectedAlmacenCodigo}
                       selectedPedidoCodigo={selectedPedidoCodigo}
                       selectedProductoId={selectedProductoId}
-                      onSelectUnidad={setSelectedUnidadCodigo}
-                      onSelectAlmacen={setSelectedAlmacenCodigo}
-                      onSelectPedido={setSelectedPedidoCodigo}
-                      onSelectProducto={(codPed, prodId, uCod) => {
-                        setSelectedPedidoCodigo(codPed);
-                        setSelectedProductoId(prodId);
-                        if (uCod) setSelectedUnidadCodigo(uCod);
-                      }}
+                      onSelectUnidad={seleccionarUnidad}
+                      onSelectAlmacen={seleccionarAlmacen}
+                      onSelectPedido={seleccionarPedido}
+                      onSelectProducto={seleccionarProducto}
                       rutas={rutasMapa}
                       rutasDetalle={sinDatos ? [] : rutasApiData}
                       modo={esOperacion ? 'operacion' : 'simulacion'}

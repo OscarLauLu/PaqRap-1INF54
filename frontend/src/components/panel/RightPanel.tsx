@@ -718,8 +718,19 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             {enRiesgo.map(p => {
               const c = CRITICIDAD.find(x => x.valor === p.criticidad);
               const limite = campo(p, ['fechaHoraLimite', 'fechaLimite', 'plazoLimite', 'horaLimite', 'fechaEntregaLimite']);
+              const esSel = selectedPedidoCodigo === p.codigo;
               return (
-                <div key={p.codigo} className="flex items-center gap-2 rounded-md px-1.5 py-1 text-[13px] hover:bg-gray-50">
+                <button
+                  key={p.codigo}
+                  type="button"
+                  onClick={() => onSelectPedido(p.codigo)}
+                  title="Clic para resaltar este pedido en el mapa"
+                  className={`w-full flex items-center gap-2 rounded-md border px-1.5 py-1 text-left text-[13px] cursor-pointer transition-colors ${
+                    esSel
+                      ? 'border-(--color-brand-500) bg-(--color-brand-50)/70 ring-1 ring-(--color-brand-500)'
+                      : 'border-transparent hover:bg-gray-50'
+                  }`}
+                >
                   <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c?.color }} />
                   <span className="font-semibold text-(--color-ink-900) w-20 truncate">{p.codigo}</span>
                   <span className="text-(--color-ink-500) flex-1 truncate">{ESTADO_PEDIDO_LABEL[p.estado] ?? p.estado}</span>
@@ -731,7 +742,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   <span className="text-[11px] font-semibold shrink-0 w-16 text-right" style={{ color: c?.color }} title="Tiempo que queda hasta el plazo límite">
                     {textoHolgura(p.holguraMin) ?? c?.texto}
                   </span>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -775,6 +786,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               rutas={rutas}
               selectedUnidadCodigo={selectedUnidadCodigo}
               onSelectUnidad={onSelectUnidad}
+              selectedPedidoCodigo={selectedPedidoCodigo}
+              onSelectPedido={onSelectPedido}
               filtroSemaforo={filtros.semaforoUT}
               onCambiarFiltroSemaforo={(sem) => setFiltros({ ...filtros, semaforoUT: sem })}
               reloj={reloj}
@@ -791,6 +804,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           reloj={reloj}
           selectedAlmacenCodigo={selectedAlmacenCodigo}
           onSelectAlmacen={onSelectAlmacen}
+          selectedPedidoCodigo={selectedPedidoCodigo}
+          onSelectPedido={onSelectPedido}
         />
       </Tarjeta>
 
@@ -811,7 +826,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           onSelectEnvio={(cod) => onSelectPedido(cod)}
           onSelectProducto={(codPed, prodId, uCod) => {
             onSelectProducto(codPed, prodId, uCod);
-            if (uCod) onSelectUnidad(uCod);
           }}
         />
       </Tarjeta>
