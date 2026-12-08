@@ -41,7 +41,7 @@ import java.util.stream.Stream;
 @Service
 public class PlanMantenimientoService {
 
-    /** Carpeta con los planes 2026-2028 generados a partir del plan oficial 09.10. */
+    /** Carpeta con los planes 2026-2030 generados a partir del plan oficial 09.10. */
     static final String CARPETA_PLANES = "mantenimiento";
 
     private volatile List<Mantenimiento> plan = Collections.emptyList();
