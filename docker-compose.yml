@@ -61,7 +61,9 @@ services:
     command: ["web"]
 
   # ----------------------------------------------------------------------------
-  # Cliente Web Frontend (React + Vite en puerto 5173)
+  # Cliente Web Frontend (React compilado, servido por nginx en el puerto 5173)
+  # Cada cambio requiere: docker compose up -d --build frontend
+  # Para desarrollar con recarga en caliente usa "npm run dev" en tu máquina.
   # ----------------------------------------------------------------------------
   frontend:
     build:
@@ -70,11 +72,7 @@ services:
     container_name: paqrap-frontend
     ports:
       - "5173:5173"
-    environment:
-      - CHOKIDAR_USEPOLLING=true # Ayuda al hot reload en windows/mac
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules # Evita sobreescribir los módulos de Node instalados en Docker
+    restart: unless-stopped
     depends_on:
       - app
       - app-simulacion

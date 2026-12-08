@@ -5,27 +5,20 @@ import tailwindcss from '@tailwindcss/vite'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [tailwindcss(), react()],
+  // Solo para desarrollo, accesible únicamente desde esta máquina. En el despliegue se sirve
+  // el frontend compilado con nginx (ver Dockerfile y nginx.conf).
   server: {
-    host: true,
-    allowedHosts: ['paqrap-g9i.duckdns.org'],
     port: 5173,
-    hmr: process.env.HMR_LOCAL === 'true'
-      ? undefined
-      : {
-          host: 'paqrap-g9i.duckdns.org',
-          clientPort: 443,
-          protocol: 'wss'
-        },
     proxy: {
       // Backend de SIMULACIÓN (5D y colapso)
       '/sim/api': {
-        target: process.env.API_SIM_URL || 'http://app-simulacion:8080',
+        target: process.env.API_SIM_URL || 'http://localhost:8081',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/sim/, ''),
       },
       // Backend de OPERACIÓN (operación día a día y registro)
       '/api': {
-        target: process.env.API_URL || 'http://app:8080',
+        target: process.env.API_URL || 'http://localhost:8080',
         changeOrigin: true,
       },
     },
