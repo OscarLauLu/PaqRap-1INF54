@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, AlertTriangle, CheckCircle2, ClipboardList, Car as CarIcon, Siren, Wrench, Save, Loader2, Package } from 'lucide-react';
-import { RelojSimuladoData, Almacen, UnidadTransporte, Pedido, MetricasSimulacion, ESTADO_PEDIDO_LABEL } from '../../types';
+import React, { useEffect, useState } from 'react';
+import { ChevronDown, ChevronUp, AlertTriangle, CheckCircle2, ClipboardList, Car as CarIcon, Siren, Wrench, Save, Loader2, Package, PackagePlus } from 'lucide-react';
+import { RelojSimuladoData, Almacen, UnidadTransporte, Pedido, MetricasSimulacion, ESTADO_PEDIDO_LABEL, type Ubicacion } from '../../types';
 import type { TipoAveria } from '../../types/registro';
 import { averiasApi } from '../../api/averiasApi';
 import { formatFechaHora, parseUbicacion } from '../registro/utils';
@@ -17,6 +17,7 @@ import type { AveriaHistorial, EventoSistema, RefrigerioEnCurso } from '../../ap
 import { requiereAtencion } from '../../hooks/useHistorialAverias';
 import { Coffee, History, Radio } from 'lucide-react';
 import { RefrigeriosPanel } from './RefrigeriosPanel';
+import { RegistrarPedidoPanel } from './RegistrarPedidoPanel';
 
 const TIPOS_AVERIA: { valor: TipoAveria; etiqueta: string }[] = [
   { valor: 'TIPO_1', etiqueta: 'Tipo 1 — 2 h en el lugar' },
@@ -59,6 +60,12 @@ interface RightPanelProps {
   historialAverias?: AveriaHistorial[];
   /** Conductores en refrigerio ahora */
   refrigerios?: RefrigerioEnCurso[];
+  /** Solo en operación diaria: pestaña/tarjeta rápida para agregar pedidos desde el mapa */
+  solicitudAbrirPedido?: number;
+  ubicacionNuevoPedido?: Ubicacion | null;
+  eligiendoUbicacionPedido?: boolean;
+  onAlternarElegirUbicacionPedido?: () => void;
+  onPedidoRegistrado?: (codigoPedido?: string) => void;
 }
 
 /** Tipos de vehículo que se pueden mostrar u ocultar en el mapa */
@@ -238,13 +245,29 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   rutasDetalle,
   filtros: filtrosProp,
   onCambiarFiltros,
+  modo = 'simulacion',
   eventos = [],
   historialAverias = [],
   refrigerios = [],
+  solicitudAbrirPedido = 0,
+  ubicacionNuevoPedido = null,
+  eligiendoUbicacionPedido = false,
+  onAlternarElegirUbicacionPedido,
+  onPedidoRegistrado,
 }) => {
   // El detalle de cada vehículo, almacén y pedido se ve en el mapa: al hacer clic en su ícono se abre un popup.
-  // Tarjetas abiertas (pueden ser varias). Al inicio solo "Mostrar en el mapa".
-  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set(['mapa', 'eventos', 'refrigerio']));
+  // Tarjetas abiertas (pueden ser varias). En operación diaria también arranca abierta "Agregar pedido".
+  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set(['mapa', 'eventos', 'refrigerio', 'nuevo-pedido']));
+
+  // Cuando el usuario hace clic en el botón "Agregar pedido" del mapa, abre la tarjeta y se desplaza a ella
+  useEffect(() => {
+    if (solicitudAbrirPedido <= 0) return;
+    setAbiertas((prev) => new Set(prev).add('nuevo-pedido'));
+    const t = window.setTimeout(() => {
+      document.getElementById('tarjeta-nuevo-pedido')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [solicitudAbrirPedido]);
   const [filtrosLocal, setFiltrosLocal] = useState<FiltrosPanel>(FILTROS_VACIOS);
   const filtros = filtrosProp ?? filtrosLocal;
   const setFiltros = (f: FiltrosPanel) => (onCambiarFiltros ? onCambiarFiltros(f) : setFiltrosLocal(f));
@@ -462,6 +485,25 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* ===== Agregar pedido (solo en Operación día a día) ===== */}
+      {modo === 'operacion' && (
+        <Tarjeta
+          titulo="Agregar pedido"
+          Icono={PackagePlus}
+          id="tarjeta-nuevo-pedido"
+          insignia={porAtender > 0 ? { texto: `${porAtender} por atender`, tono: 'gris' } : undefined}
+          abierta={abiertas.has('nuevo-pedido')}
+          onToggle={() => toggleSection('nuevo-pedido')}
+        >
+          <RegistrarPedidoPanel
+            ubicacionElegida={ubicacionNuevoPedido}
+            eligiendoUbicacion={eligiendoUbicacionPedido}
+            onAlternarElegirUbicacion={onAlternarElegirUbicacionPedido}
+            onPedidoRegistrado={onPedidoRegistrado}
+          />
+        </Tarjeta>
+      )}
 
       {/* ===== Eventos: contadores y los 5 últimos eventos del sistema (antes "Incidencias") ===== */}
       <Tarjeta

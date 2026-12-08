@@ -64,7 +64,7 @@ export const App: React.FC = () => {
     alternarPausa,
   } = useSimulacion(1000);
   const { unidades, selectedUnidadCodigo, setSelectedUnidadCodigo } = useFlota(4000);
-  const { pedidos } = useMapaOperaciones(4000);
+  const { pedidos, refresh: refrescarPedidos } = useMapaOperaciones(4000);
   const { metricas } = useMetricas(5000);
   const [selectedAlmacenCodigo, setSelectedAlmacenCodigo] = useState<string | null>(null);
   const [selectedPedidoCodigo, setSelectedPedidoCodigo] = useState<string | null>(null);
@@ -280,6 +280,32 @@ export const App: React.FC = () => {
   // Panel derecho de la simulación: se puede ocultar para que el mapa ocupe más espacio
   // Siempre arranca cerrado al entrar a la pantalla (el mapa se ve completo)
   const [panelAbierto, setPanelAbierto] = useState(false);
+
+  // Solo en Operación día a día: pestaña rápida para agregar pedidos directo desde el mapa
+  const [solicitudAbrirPedido, setSolicitudAbrirPedido] = useState(0);
+  const [eligiendoUbicacionPedido, setEligiendoUbicacionPedido] = useState(false);
+  const [ubicacionNuevoPedido, setUbicacionNuevoPedido] = useState<Ubicacion | null>(null);
+
+  useEffect(() => {
+    if (!esOperacion) setEligiendoUbicacionPedido(false);
+  }, [esOperacion]);
+
+  const abrirAgregarPedido = () => {
+    setPanelAbierto(true);
+    setSolicitudAbrirPedido((n) => n + 1);
+  };
+
+  const onPedidoRegistradoEnMapa = async (codigoPedido?: string) => {
+    setEligiendoUbicacionPedido(false);
+    setUbicacionNuevoPedido(null);
+    await refrescarPedidos();
+    if (codigoPedido) {
+      setSelectedPedidoCodigo(codigoPedido);
+      setSelectedProductoId(null);
+      setSelectedUnidadCodigo(null);
+      setSelectedAlmacenCodigo(null);
+    }
+  };
 
   // El backend de simulación tiene UN solo motor y sus datos pertenecen al ÚLTIMO escenario
   // que lo inició (5D o colapso). Recordamos cuál fue.
@@ -648,6 +674,14 @@ export const App: React.FC = () => {
                       }}
                       mostrarPorAtender={esOperacion}
                       filtros={filtros}
+                      onAbrirAgregarPedido={esOperacion ? abrirAgregarPedido : undefined}
+                      agregarPedidoAbierto={esOperacion && panelAbierto}
+                      eligiendoUbicacion={esOperacion && eligiendoUbicacionPedido}
+                      onElegirUbicacion={(ubic) => {
+                        setUbicacionNuevoPedido(ubic);
+                        setEligiendoUbicacionPedido(false);
+                      }}
+                      onCancelarElegirUbicacion={() => setEligiendoUbicacionPedido(false)}
                       ocupacionGlobal={{
                         flota: {
                           pct: pctOcupacionFlota,
@@ -687,6 +721,11 @@ export const App: React.FC = () => {
                       eventos={sinDatos ? [] : eventos}
                       historialAverias={sinDatos ? [] : historialAverias}
                       refrigerios={sinDatos ? [] : refrigerios}
+                      solicitudAbrirPedido={solicitudAbrirPedido}
+                      ubicacionNuevoPedido={ubicacionNuevoPedido}
+                      eligiendoUbicacionPedido={eligiendoUbicacionPedido}
+                      onAlternarElegirUbicacionPedido={() => setEligiendoUbicacionPedido((v) => !v)}
+                      onPedidoRegistrado={onPedidoRegistradoEnMapa}
                     />
                   </div>
                 </div>
