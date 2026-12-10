@@ -34,6 +34,8 @@ public final class DesvioRutas {
     private static final int MARGEN_RETORNO_MIN = 15;
     /** Un pedido solo se saca de una ruta para dejar paso a otro si le sobran al menos estas horas de plazo. */
     public static final int HOLGURA_MIN_PARA_CEDER_H = 6;
+    /** Holgura (h) por debajo de la cual un pedido es crítico y se atiende antes que el resto de la ruta. */
+    public static final int HORAS_CRITICO = 12;
     /** …y su plazo debe ser al menos tantas horas posterior al del pedido que lo reemplaza. */
     public static final int VENTAJA_PLAZO_H = 4;
 
@@ -72,7 +74,8 @@ public final class DesvioRutas {
     public static boolean admiteDesvio(Ruta r) {
         if (r == null || r.getUnidadTransporte() == null || r.getUnidadTransporte().getTipo() == null) return false;
         if (r.getRescate() != null) return false;
-        if (r.getEstado() != EstadoRuta.PLANIFICADA && r.getEstado() != EstadoRuta.EN_EJECUCION) return false;
+        // REPLANIFICADA es una ruta en curso que pasó por un bloqueo: también puede desviarse
+        if (r.getEstado() == EstadoRuta.COMPLETADA) return false;
         // EN_REFRIGERIO: la ruta ya está asignada pero la unidad sale recién al terminar de comer
         var estado = r.getUnidadTransporte().getEstadoOperativo();
         return estado == com.paqrap.logistics.flota.model.EstadoOperativo.EN_RUTA
@@ -91,11 +94,13 @@ public final class DesvioRutas {
         int minPos = salida.puedeCambiarDestino() ? 0 : 1;
         List<Pedido> base = new ArrayList<>();
         for (ParadaRuta p : pendientes) base.add(p.getPedido());
+        // Un pedido crítico (poca holgura) va primero: la unidad lo atiende antes que sus pedidos con más plazo
+        boolean critico = pedido.getPlazoLimiteEntrega().isBefore(ahora.plusHours(HORAS_CRITICO));
 
         Desvio mejor = null;
         // 1) Inserción: solo antes de salir (en camino no hay cómo cargar producto de más)
         if (!salida.enCamino() && carga + pedido.getCantidadUnidades() <= capacidad) {
-            for (int k = 0; k <= base.size(); k++) {
+            for (int k = 0; k <= (critico ? 0 : base.size()); k++) {
                 List<Pedido> editada = new ArrayList<>(base);
                 editada.add(k, pedido);
                 Plan plan = simular(ruta, salida, pendientes, base, editada, k, red, limiteRetorno);
@@ -118,7 +123,7 @@ public final class DesvioRutas {
             if (salida.enCamino() && pedido.getCantidadUnidades() > cedido.getCantidadUnidades()) continue;
             List<Pedido> sinCedido = new ArrayList<>(base);
             sinCedido.remove(j);
-            for (int k = minPos; k <= sinCedido.size(); k++) {
+            for (int k = minPos; k <= (critico ? Math.min(minPos, sinCedido.size()) : sinCedido.size()); k++) {
                 List<Pedido> editada = new ArrayList<>(sinCedido);
                 editada.add(k, pedido);
                 Plan plan = simular(ruta, salida, pendientes, base, editada, Math.min(k, j), red, limiteRetorno);

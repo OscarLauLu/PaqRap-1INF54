@@ -114,6 +114,8 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                 .min(LocalDateTime::compareTo)
                 .orElse(LocalDateTime.now());
         boolean conRefrigerio = refrigerios != null && instante != null;
+        // Operación día a día: el refrigerio no retiene a una unidad libre (ni "come primero" ni límite de regreso)
+        boolean salidaInmediata = conRefrigerio && refrigerios.isSalidaInmediata();
         // Turnos (unidad|turno) ya cubiertos: se copian para simular los refrigerios que este plan provoca
         Set<String> comidas = conRefrigerio ? refrigerios.copiaComidas() : new HashSet<>();
 
@@ -131,7 +133,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                 LocalDateTime finRefrigerio = refrigerios.finRefrigerio(v.getCodigo());
                 if (finRefrigerio != null && finRefrigerio.isAfter(desde)) {
                     desde = finRefrigerio;              // está comiendo: sale cuando termine
-                } else if (!comio(comidas, v, desde) && VentanaRefrigerio.puedeIniciar(v.getCodigo(), desde)) {
+                } else if (!salidaInmediata && !comio(comidas, v, desde) && VentanaRefrigerio.puedeIniciar(v.getCodigo(), desde)) {
                     marcarComida(comidas, v, desde);    // libre en el almacén y en su ventana: come primero
                     desde = desde.plusMinutes(VentanaRefrigerio.DURACION_MIN);
                 }
@@ -168,7 +170,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                 LocalDateTime tiempoInicio = vehiculoDisponibleDesde.get(vehiculo);
                 Nodo nodoOrigen = vehiculoUbicacionActual.get(vehiculo);
                 // Debe volver a tiempo para que su conductor coma dentro de su ventana (RF-44)
-                LocalDateTime limiteRetorno = conRefrigerio
+                LocalDateTime limiteRetorno = conRefrigerio && !salidaInmediata
                         ? VentanaRefrigerio.limiteRetorno(tiempoInicio, comio(comidas, vehiculo, tiempoInicio)) : null;
 
                 // Construir la mejor ruta para este vehículo usando ACO

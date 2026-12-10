@@ -30,6 +30,30 @@ public class ControlRefrigerios {
     private final Set<String> comidas = ConcurrentHashMap.newKeySet();
     /** Fin del refrigerio en curso, por unidad. */
     private final Map<String, LocalDateTime> finPorUnidad = new ConcurrentHashMap<>();
+    /**
+     * Operación día a día: un pedido registrado sale de inmediato. El límite de refrigerio no retiene a una unidad
+     * libre, aunque su viaje termine fuera de la ventana de su conductor, y no se encolan viajes a futuro.
+     */
+    private volatile boolean salidaInmediata;
+
+    public boolean isSalidaInmediata() {
+        return salidaInmediata;
+    }
+
+    public void setSalidaInmediata(boolean salidaInmediata) {
+        this.salidaInmediata = salidaInmediata;
+    }
+
+    /** Máximo de unidades de un mismo tipo comiendo a la vez: una por grupo (28 autos → 6). */
+    public static int maxComiendoALaVez(int unidadesDelTipo) {
+        return Math.max(1, (unidadesDelTipo + VentanaRefrigerio.GRUPOS - 1) / VentanaRefrigerio.GRUPOS);
+    }
+
+    private static String tipoDe(UnidadTransporte u) {
+        if (u.getTipo() != null && u.getTipo().getCodigo() != null) return u.getTipo().getCodigo();
+        String c = u.getCodigo();
+        return c.length() >= 2 ? c.substring(0, 2) : c;
+    }
 
     public void limpiar() {
         comidas.clear();
@@ -75,6 +99,19 @@ public class ControlRefrigerios {
                                 java.util.function.Predicate<UnidadTransporte> enAlmacen, LocalDateTime ahora) {
         List<Cambio> cambios = new ArrayList<>();
         if (unidades == null || ahora == null) return cambios;
+        // Tope por tipo: a lo más una quinta parte de los autos (o motos, o bicis) come a la vez. Así, si la
+        // operación arranca a mitad de turno o varias unidades vuelven juntas, no se juntan dos grupos y la
+        // mayoría sigue disponible; las que esperan comen cuando otra termina.
+        Map<String, Integer> totalPorTipo = new java.util.HashMap<>();
+        Map<String, Integer> comiendoPorTipo = new java.util.HashMap<>();
+        for (UnidadTransporte u : unidades) {
+            if (u == null || u.getCodigo() == null || u.isDadaDeBaja()) continue;
+            totalPorTipo.merge(tipoDe(u), 1, Integer::sum);
+            LocalDateTime fin = finPorUnidad.get(u.getCodigo());
+            if (u.getEstadoOperativo() == EstadoOperativo.EN_REFRIGERIO && fin != null && ahora.isBefore(fin)) {
+                comiendoPorTipo.merge(tipoDe(u), 1, Integer::sum);
+            }
+        }
         for (UnidadTransporte u : unidades) {
             if (u == null || u.getCodigo() == null) continue;
             String codigo = u.getCodigo();
@@ -96,6 +133,10 @@ public class ControlRefrigerios {
             LocalDateTime finNuevo = ahora.plusMinutes(VentanaRefrigerio.DURACION_MIN);
             LocalDateTime salida = proximaSalida.apply(codigo);
             if (salida != null && salida.isBefore(finNuevo)) continue;   // sale antes: come a su regreso
+            String tipo = tipoDe(u);
+            int tope = maxComiendoALaVez(totalPorTipo.getOrDefault(tipo, 0));
+            if (comiendoPorTipo.getOrDefault(tipo, 0) >= tope) continue;   // espera a que otro termine
+            comiendoPorTipo.merge(tipo, 1, Integer::sum);
 
             comidas.add(codigo + "|" + VentanaRefrigerio.claveTurno(ahora));
             finPorUnidad.put(codigo, finNuevo);
