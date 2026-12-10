@@ -1001,7 +1001,6 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
           const contienePedidoSel = !!selectedPedidoCodigo && (r.codigosPedidos?.includes(selectedPedidoCodigo) ?? false);
           const esSel = (codigoSel === r.unidadCodigo) || contienePedidoSel;
           const hayOtraSel = (!!codigoSel && !esSel) || (!!selectedPedidoCodigo && !contienePedidoSel);
-          const colorRuta = (unidadRuta && COLOR_TIPO[unidadRuta.tipoNombre]) ?? '#2563EB';
           let d: string;
           const trazado = trazados.get(r.unidadCodigo);
           const dibujado = recorrido.current.get(r.unidadCodigo);
