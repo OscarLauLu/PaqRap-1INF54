@@ -282,11 +282,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onPedidoRegistrado,
 }) => {
   // Pestaña activa y tarjetas abiertas (pueden ser varias dentro de cada pestaña).
-  // "Agregar pedido" arranca cerrada: se abre con el botón del mapa o desde su pestaña.
+  // Al inicio todas cerradas (commit 8452bb9). "Agregar pedido" se abre con el botón del mapa o desde su pestaña.
   const [pestana, setPestana] = useState<Pestana>('ahora');
-  const [abiertas, setAbiertas] = useState<Set<string>>(
-    () => new Set(['riesgo', 'averias', 'resumen', 'vehiculos', 'envios']),
-  );
+  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set());
 
   // Abre una tarjeta (sin cerrarla si ya estaba abierta)
   const abrir = (clave: string) =>
