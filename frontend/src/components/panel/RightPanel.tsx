@@ -4,9 +4,9 @@ import { RelojSimuladoData, Almacen, UnidadTransporte, Pedido, MetricasSimulacio
 import type { TipoAveria } from '../../types/registro';
 import { averiasApi } from '../../api/averiasApi';
 import { formatFechaHora, parseUbicacion } from '../registro/utils';
-import { Eye, EyeOff, Layers, Warehouse } from 'lucide-react';
+import { Eye, EyeOff, Layers } from 'lucide-react';
 import { Bodega, VehiculoRealista } from '../mapa/IconosMapa';
-import { FILTROS_VACIOS, alternarCapa, capaAlmacen, nivelSemaforoAlmacen, type CapaMapa, type FiltrosPanel, type SemaforoUT } from '../../hooks/filtros';
+import { FILTROS_VACIOS, alternarCapa, capaAlmacen, nivelSemaforoAlmacen, type CapaMapa, type FiltrosPanel } from '../../hooks/filtros';
 import { ListaUnidadesPanel } from './ListaUnidadesPanel';
 import { ListaAlmacenesPanel } from './ListaAlmacenesPanel';
 import { ListaEnviosPanel } from './ListaEnviosPanel';
@@ -27,6 +27,32 @@ const TIPOS_AVERIA: { valor: TipoAveria; etiqueta: string }[] = [
 
 const selectBase =
   'w-full rounded-lg border border-(--color-ink-300) bg-white px-3 py-2 text-sm text-(--color-ink-900) outline-none focus:border-(--color-brand-500) focus:ring-2 focus:ring-(--color-brand-100) disabled:bg-gray-100';
+
+/** Pestañas del panel: cada tarjeta vive en una sola */
+type Pestana = 'ahora' | 'pedidos' | 'flota' | 'almacenes' | 'mas';
+
+const TABS: { id: Pestana; etiqueta: string }[] = [
+  { id: 'ahora', etiqueta: 'Ahora' },
+  { id: 'pedidos', etiqueta: 'Pedidos' },
+  { id: 'flota', etiqueta: 'Flota' },
+  { id: 'almacenes', etiqueta: 'Almacenes' },
+  { id: 'mas', etiqueta: 'Más' },
+];
+
+/** A qué pestaña pertenece cada tarjeta (sirve para los KPIs y para saltar desde el mapa) */
+const PESTANA_DE: Record<string, Pestana> = {
+  riesgo: 'ahora',
+  averias: 'ahora',
+  eventos: 'ahora',
+  'nuevo-pedido': 'pedidos',
+  resumen: 'pedidos',
+  envios: 'pedidos',
+  vehiculos: 'flota',
+  refrigerio: 'flota',
+  almacenes: 'almacenes',
+  mapa: 'mas',
+  costo: 'mas',
+};
 
 interface RightPanelProps {
   // Se mantiene en la interfaz por compatibilidad con App.tsx; la fecha simulada ya se muestra
@@ -50,8 +76,8 @@ interface RightPanelProps {
   filtros?: FiltrosPanel;
   onCambiarFiltros?: (filtros: FiltrosPanel) => void;
   /**
-   * 'operacion': panel de la Operación día a día (registro de avería, resumen, vehículos, stock, incidencias y costo).
-   * 'simulacion' (por defecto): además muestra el detalle de vehículos y pedidos.
+   * 'operacion': panel de la Operación día a día (incluye "Agregar pedido").
+   * 'simulacion' (por defecto): sin la tarjeta de agregar pedido.
    */
   modo?: 'operacion' | 'simulacion';
   /** Últimos 5 eventos del sistema, más reciente primero (cuadro "Eventos") */
@@ -160,7 +186,7 @@ const Tarjeta: React.FC<{
 }> = ({ titulo, Icono, abierta, onToggle, extra, id, insignia, children }) => (
   <div
     id={id}
-    className={`scroll-mt-36 rounded-xl border bg-white shadow-sm overflow-hidden transition-colors ${
+    className={`scroll-mt-2 rounded-xl border bg-white shadow-sm overflow-hidden transition-colors ${
       abierta ? 'border-(--color-brand-500)/40' : 'border-(--color-line-200)'
     }`}
   >
@@ -255,36 +281,53 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onAlternarElegirUbicacionPedido,
   onPedidoRegistrado,
 }) => {
-  // El detalle de cada vehículo, almacén y pedido se ve en el mapa: al hacer clic en su ícono se abre un popup.
-  // Tarjetas abiertas (pueden ser varias). En operación diaria también arranca abierta "Agregar pedido".
-  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set(['mapa', 'eventos', 'refrigerio', 'nuevo-pedido']));
+  // Pestaña activa y tarjetas abiertas (pueden ser varias dentro de cada pestaña).
+  // Al inicio todas cerradas (commit 8452bb9). "Agregar pedido" se abre con el botón del mapa o desde su pestaña.
+  const [pestana, setPestana] = useState<Pestana>('ahora');
+  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set());
+
+  // Abre una tarjeta (sin cerrarla si ya estaba abierta)
+  const abrir = (clave: string) =>
+    setAbiertas((prev) => (prev.has(clave) ? prev : new Set(prev).add(clave)));
+
+  // Abre la tarjeta indicada, cambia a su pestaña y se desplaza hasta ella
+  const irATarjeta = (clave: string) => {
+    setPestana(PESTANA_DE[clave] ?? 'ahora');
+    abrir(clave);
+    setTimeout(() => document.getElementById(`tarjeta-${clave}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+  };
 
   // Cuando el usuario hace clic en el botón "Agregar pedido" del mapa, abre la tarjeta y se desplaza a ella
   useEffect(() => {
     if (solicitudAbrirPedido <= 0) return;
+    setPestana('pedidos');
     setAbiertas((prev) => new Set(prev).add('nuevo-pedido'));
     const t = window.setTimeout(() => {
       document.getElementById('tarjeta-nuevo-pedido')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 60);
+    }, 80);
     return () => window.clearTimeout(t);
   }, [solicitudAbrirPedido]);
 
   // Vinculación bi-direccional mapa -> panel (F01 y F05): al seleccionar una UT o almacén en el mapa,
-  // expande automáticamente su tarjeta para mostrar el elemento resaltado en la lista.
+  // se abre su tarjeta. Si estás en "Ahora" (registrando una avería, por ejemplo) no te saca de ahí.
   useEffect(() => {
     if (!selectedUnidadCodigo || selectedPedidoCodigo) return;
-    setAbiertas((prev) => (prev.has('vehiculos') ? prev : new Set(prev).add('vehiculos')));
+    abrir('vehiculos');
+    setPestana((p) => (p === 'ahora' ? p : 'flota'));
   }, [selectedUnidadCodigo, selectedPedidoCodigo]);
 
   useEffect(() => {
     if (!selectedAlmacenCodigo) return;
-    setAbiertas((prev) => (prev.has('almacenes') ? prev : new Set(prev).add('almacenes')));
+    setPestana((p) => (p === 'ahora' ? p : 'almacenes'));
   }, [selectedAlmacenCodigo]);
 
+  // Al elegir un pedido solo se abre su tarjeta de envíos; no se cambia de pestaña
+  // porque el clic suele venir de una lista del propio panel.
   useEffect(() => {
     if (!selectedPedidoCodigo) return;
-    setAbiertas((prev) => (prev.has('envios') ? prev : new Set(prev).add('envios')));
+    abrir('envios');
   }, [selectedPedidoCodigo]);
+
   const [filtrosLocal, setFiltrosLocal] = useState<FiltrosPanel>(FILTROS_VACIOS);
   const filtros = filtrosProp ?? filtrosLocal;
   const setFiltros = (f: FiltrosPanel) => (onCambiarFiltros ? onCambiarFiltros(f) : setFiltrosLocal(f));
@@ -296,19 +339,40 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [tipoAveria, setTipoAveria] = useState<TipoAveria>('TIPO_1');
   const [registrandoAveria, setRegistrandoAveria] = useState(false);
   const [avisoAveria, setAvisoAveria] = useState<{ ok: boolean; texto: string } | null>(null);
+  const [verHistorial, setVerHistorial] = useState(true);
 
-  // Ejemplo para el placeholder: el código de una unidad real, si hay datos
-  const ejemploUnidad = unidades.find(u => u.activo)?.codigo ?? 'A3';
+  // Unidades que se pueden averiar: activas y que todavía no estén averiadas
+  const unidadesAveriables = unidades
+    .filter((u) => u.activo && u.estadoOperativo !== 'AVERIADA')
+    .sort((a, b) => a.codigo.localeCompare(b.codigo, undefined, { numeric: true }));
+
+  // Si el usuario selecciona una unidad (en el mapa o en la lista), queda lista para averiar
+  useEffect(() => {
+    if (!selectedUnidadCodigo) return;
+    const u = unidades.find((x) => x.codigo === selectedUnidadCodigo);
+    if (u && u.activo && u.estadoOperativo !== 'AVERIADA') {
+      setUnidadAveria(u.codigo);
+      setAvisoAveria(null);
+    }
+    // Solo cuando cambia la selección: si dependiera de "unidades" pisaría lo que el usuario eligió en el select
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedUnidadCodigo]);
+
+  // Botón 🔧 de la lista de unidades: abre "Averías" con esa unidad ya elegida
+  const averiarUnidad = (codigo: string) => {
+    setUnidadAveria(codigo);
+    setAvisoAveria(null);
+    irATarjeta('averias');
+  };
 
   const registrarAveria = async () => {
-    const codigo = unidadAveria.trim().toUpperCase();
-    if (!codigo) {
-      setAvisoAveria({ ok: false, texto: 'Escribe el código de la unidad averiada.' });
+    if (!unidadAveria) {
+      setAvisoAveria({ ok: false, texto: 'Elige la unidad averiada.' });
       return;
     }
-    const unidad = unidades.find(u => u.codigo.toUpperCase() === codigo);
+    const unidad = unidades.find((u) => u.codigo === unidadAveria);
     if (!unidad || !unidad.activo) {
-      setAvisoAveria({ ok: false, texto: `No existe una unidad activa con el código ${codigo}.` });
+      setAvisoAveria({ ok: false, texto: `No existe una unidad activa con el código ${unidadAveria}.` });
       return;
     }
     if (unidad.estadoOperativo === 'AVERIADA') {
@@ -425,12 +489,6 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     chipsFiltros.push({ clave: 'semAlm', texto: `Almacenes: ${ETQ_SEM_ALM[semAlm]}`, quitar: () => setFiltros({ ...filtros, semaforoAlmacen: 'TODOS' }) });
   }
 
-  // Abre la tarjeta indicada y se desplaza hasta ella
-  const irATarjeta = (clave: string) => {
-    setAbiertas((prev) => new Set(prev).add(clave));
-    setTimeout(() => document.getElementById(`tarjeta-${clave}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
-  };
-
   const CLASE_KPI: Record<'rojo' | 'ambar' | 'verde' | 'azul' | 'gris', string> = {
     rojo: 'bg-red-50 border-red-200 text-red-700',
     ambar: 'bg-amber-50 border-amber-200 text-amber-700',
@@ -438,495 +496,564 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     azul: 'bg-blue-50 border-blue-200 text-blue-700',
     gris: 'bg-gray-50 border-gray-200 text-gray-500',
   };
+  // KPIs de acción: lo que pide una decisión ahora. El % entregado vive en "Resumen de pedidos".
   const kpis: { clave: string; valor: string; etiqueta: string; tono: keyof typeof CLASE_KPI; ayuda: string }[] = [
     { clave: 'riesgo', valor: String(nCriticos), etiqueta: 'Críticos', tono: nCriticos > 0 ? 'rojo' : 'gris', ayuda: 'Pedidos críticos: ver pedidos en riesgo' },
-    { clave: 'vehiculos', valor: String(nAveriadas), etiqueta: 'Averiadas', tono: nAveriadas > 0 ? 'ambar' : 'gris', ayuda: 'Unidades averiadas o en mantenimiento: ver unidades' },
+    { clave: 'averias', valor: String(nAveriasSinSocorro), etiqueta: 'Sin socorro', tono: nAveriasSinSocorro > 0 ? 'rojo' : 'gris', ayuda: 'Averías que aún no tienen socorro: ver averías' },
+    { clave: 'resumen', valor: String(activos.length), etiqueta: 'Pendientes', tono: 'azul', ayuda: 'Pedidos sin entregar: ver resumen' },
     { clave: 'vehiculos', valor: `${nEnRutaUT}/${unidades.length}`, etiqueta: 'En ruta', tono: 'verde', ayuda: 'Unidades en ruta del total: ver unidades' },
-    { clave: 'resumen', valor: `${pctCumplimiento.toFixed(0)}%`, etiqueta: 'Entregado', tono: 'azul', ayuda: 'Pedidos entregados: ver resumen' },
   ];
 
+  // Insignia de cada pestaña: lo urgente se ve aunque no estés en ella
+  const insigniasTab: Partial<Record<Pestana, { n: number; tono: TonoInsignia }>> = {
+    ahora: { n: nCriticos + nAveriasSinSocorro, tono: 'rojo' },
+    pedidos: { n: porAtender, tono: 'gris' },
+    almacenes: { n: nAlmCriticos, tono: 'rojo' },
+  };
+
   return (
-    <div className="w-full h-full flex-shrink-0 space-y-3 overflow-y-auto pr-2 scrollbar-thin">
-      {metricas.instanteColapso && (
-        <div className="bg-red-50 border border-red-300 rounded-xl p-3 text-center mb-2">
-          <div className="flex items-center justify-center gap-2 text-red-700 font-bold text-sm">
-            <AlertTriangle size={16} /> Colapso logístico
-          </div>
-          <p className="text-[13px] text-red-600 mt-1">
-            Un pedido incumplió su plazo. Simulación detenida
-            {typeof metricas.volumenPedidosColapso === 'number' && (
-              <> con {metricas.volumenPedidosColapso} pedido(s) activos en ese instante.</>
-            )}
-          </p>
-        </div>
-      )}
-
-      {/* ===== Franja de alertas: siempre a la vista, cada dato lleva a su tarjeta ===== */}
-      <div className="sticky top-0 z-10 space-y-2 rounded-xl border border-(--color-line-200) bg-white p-2 shadow-sm">
-        <div className="grid grid-cols-4 gap-1.5">
-          {kpis.map((k) => (
-            <button
-              key={k.etiqueta}
-              type="button"
-              onClick={() => irATarjeta(k.clave)}
-              title={k.ayuda}
-              className={`rounded-lg border px-1.5 py-1.5 text-center transition-opacity hover:opacity-80 ${CLASE_KPI[k.tono]}`}
-            >
-              <div className="text-[15px] font-extrabold leading-tight">{k.valor}</div>
-              <div className="text-[10px] font-semibold leading-tight">{k.etiqueta}</div>
-            </button>
-          ))}
-        </div>
-
-        {/* Filtros activos: así nadie olvida que dejó uno puesto */}
-        {nFiltros > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {chipsFiltros.map((c) => (
-              <span
-                key={c.clave}
-                className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700"
-              >
-                {c.texto}
-                <button type="button" onClick={c.quitar} aria-label={`Quitar filtro: ${c.texto}`} className="hover:text-blue-900">
-                  ✕
-                </button>
-              </span>
-            ))}
-            <button
-              type="button"
-              onClick={() => setFiltros(FILTROS_VACIOS)}
-              className="text-[11px] font-semibold text-(--color-brand-500) hover:underline"
-            >
-              Limpiar filtros
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* ===== Agregar pedido (solo en Operación día a día) ===== */}
-      {modo === 'operacion' && (
-        <Tarjeta
-          titulo="Agregar pedido"
-          Icono={PackagePlus}
-          id="tarjeta-nuevo-pedido"
-          insignia={porAtender > 0 ? { texto: `${porAtender} por atender`, tono: 'gris' } : undefined}
-          abierta={abiertas.has('nuevo-pedido')}
-          onToggle={() => toggleSection('nuevo-pedido')}
-        >
-          <RegistrarPedidoPanel
-            ubicacionElegida={ubicacionNuevoPedido}
-            eligiendoUbicacion={eligiendoUbicacionPedido}
-            onAlternarElegirUbicacion={onAlternarElegirUbicacionPedido}
-            onPedidoRegistrado={onPedidoRegistrado}
-          />
-        </Tarjeta>
-      )}
-
-      {/* ===== Eventos: contadores y los 5 últimos eventos del sistema (antes "Incidencias") ===== */}
-      <Tarjeta
-        titulo="Eventos"
-        Icono={Radio}
-        id="tarjeta-eventos"
-        insignia={{ texto: String(metricas.bloqueosOcurridos + metricas.averiasOcurridas), tono: 'gris' }}
-        abierta={abiertas.has('eventos')}
-        onToggle={() => toggleSection('eventos')}
-      >
-        <EventosPanel
-          eventos={eventos}
-          bloqueosOcurridos={metricas.bloqueosOcurridos}
-          averiasOcurridas={metricas.averiasOcurridas}
-        />
-      </Tarjeta>
-
-      {/* ===== En refrigerio: conductores comiendo en el almacén y cuánto les queda ===== */}
-      <Tarjeta
-        titulo={`En refrigerio (${refrigerios.length})`}
-        Icono={Coffee}
-        id="tarjeta-refrigerio"
-        insignia={{ texto: refrigerios.length > 0 ? `${refrigerios.length} comiendo` : 'nadie', tono: 'gris' }}
-        abierta={abiertas.has('refrigerio')}
-        onToggle={() => toggleSection('refrigerio')}
-      >
-        <RefrigeriosPanel refrigerios={refrigerios} />
-      </Tarjeta>
-
-      {/* ===== Mostrar en el mapa: encender o apagar cada tipo de vehículo y cada almacén ===== */}
-      <Tarjeta
-        titulo="Mostrar en el mapa"
-        Icono={Layers}
-        id="tarjeta-mapa"
-        insignia={nFiltros > 0 ? { texto: `${nFiltros} ${nFiltros === 1 ? 'filtro' : 'filtros'}`, tono: 'ambar' } : undefined}
-        abierta={abiertas.has('mapa')}
-        onToggle={() => toggleSection('mapa')}
-        extra={
-          nOcultos > 0 ? (
-            <button
-              type="button"
-              onClick={() => setFiltros(FILTROS_VACIOS)}
-              className="shrink-0 text-xs font-semibold text-(--color-brand-500) hover:underline"
-              title="Volver a mostrar todo"
-            >
-              Ver todo ({nOcultos})
-            </button>
-          ) : undefined
-        }
-      >
-        {/* Dos columnas: vehículos a la izquierda y almacenes a la derecha */}
-        <div className="grid grid-cols-[1.15fr_1fr] gap-3">
-          <div className="space-y-0.5">
-            <TituloGrupo titulo="Vehículos" />
-            {CAPAS_VEHICULO.map(({ capa, etiqueta, tipo, color }) => (
-              <FilaCapa
-                key={capa}
-                etiqueta={etiqueta}
-                detalle={`${unidades.filter((u) => u.tipoNombre === capa).length}`}
-                icono={<MiniVehiculo tipo={tipo} color={color} />}
-                visible={visible(capa)}
-                onAlternar={() => setFiltros(alternarCapa(filtros, capa))}
-              />
-            ))}
-          </div>
-
-          <div className="space-y-0.5">
-            <TituloGrupo titulo="Almacenes" />
-            {almacenes.map((alm) => {
-              const d = datosAlmacen(alm);
-              return (
-                <FilaCapa
-                  key={alm.codigo}
-                  etiqueta={d.nombre}
-                  icono={<MiniBodega letra={d.letra} color={d.color} />}
-                  visible={visible(capaAlmacen(alm))}
-                  onAlternar={() => setFiltros(alternarCapa(filtros, capaAlmacen(alm)))}
-                />
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Filtro global por semáforo de ocupación de UT (Sí3) */}
-        <div className="pt-2.5 mt-2.5 border-t border-gray-100">
-          <span className="block text-[11px] font-bold text-(--color-ink-500) mb-1.5 uppercase tracking-wide">
-            Filtrar unidades por semáforo de carga
-          </span>
-          <div className="flex items-center gap-1">
-            {(['TODOS', 'VACIO', 'VERDE', 'AMBAR', 'ROJO'] as const).map((sem) => {
-              const activo = (filtros.semaforoUT ?? 'TODOS') === sem;
-              return (
-                <button
-                  key={sem}
-                  type="button"
-                  onClick={() => setFiltros({ ...filtros, semaforoUT: sem })}
-                  className={`flex-1 py-1 rounded text-[11px] font-bold border transition-colors ${
-                    activo
-                      ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
-                      : 'bg-white text-(--color-ink-700) border-gray-200 hover:bg-gray-50'
-                  }`}
-                >
-                  {sem === 'TODOS' ? 'Todos' : sem === 'VACIO' ? 'Vacío' : sem === 'VERDE' ? 'Bajo' : sem === 'AMBAR' ? 'Medio' : 'Lleno'}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Filtro global por semáforo de ocupación de Almacenes (Sí4) */}
-        <div className="pt-2.5 mt-2.5 border-t border-gray-100">
-          <span className="block text-[11px] font-bold text-(--color-ink-500) mb-1.5 uppercase tracking-wide">
-            Filtrar almacenes por semáforo de stock
-          </span>
-          <div className="flex items-center gap-1">
-            {(['TODOS', 'VACIO', 'VERDE', 'AMBAR', 'ROJO'] as const).map((sem) => {
-              const activo = (filtros.semaforoAlmacen ?? 'TODOS') === sem;
-              return (
-                <button
-                  key={sem}
-                  type="button"
-                  onClick={() => setFiltros({ ...filtros, semaforoAlmacen: sem })}
-                  className={`flex-1 py-1 rounded text-[11px] font-bold border transition-colors ${
-                    activo
-                      ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
-                      : 'bg-white text-(--color-ink-700) border-gray-200 hover:bg-gray-50'
-                  }`}
-                >
-                  {sem === 'TODOS' ? 'Todos' : sem === 'VACIO' ? 'Vacío' : sem === 'VERDE' ? 'Óptimo' : sem === 'AMBAR' ? 'Medio' : 'Crítico'}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </Tarjeta>
-
-      {/* Registrar avería: en la operación diaria y en las simulaciones, porque las averías ocurren en plena marcha */}
-      {/* Registrar avería (siempre visible; las averías se registran manualmente durante la simulación) */}
-      <Tarjeta titulo="Registrar avería" Icono={Wrench} id="tarjeta-averia" insignia={nAveriadas > 0 ? { texto: `${nAveriadas} ${nAveriadas === 1 ? 'averiada' : 'averiadas'}`, tono: 'ambar' } : undefined} abierta={abiertas.has('averia')} onToggle={() => toggleSection('averia')}>
-      <div className="space-y-3">
-
-        <label className="block">
-          <span className="block text-[13px] font-semibold text-(--color-ink-500) mb-1">Unidad</span>
-          <input
-            type="text"
-            value={unidadAveria}
-            onChange={(e) => { setUnidadAveria(e.target.value); setAvisoAveria(null); }}
-            onKeyDown={(e) => { if (e.key === 'Enter') registrarAveria(); }}
-            placeholder={`Ej. ${ejemploUnidad}`}
-            disabled={registrandoAveria}
-            className={selectBase}
-          />
-        </label>
-
-        <label className="block">
-          <span className="block text-[13px] font-semibold text-(--color-ink-500) mb-1">Tipo de avería</span>
-          <select
-            value={tipoAveria}
-            onChange={(e) => setTipoAveria(e.target.value as TipoAveria)}
-            disabled={registrandoAveria}
-            className={selectBase}
-          >
-            {TIPOS_AVERIA.map(t => (
-              <option key={t.valor} value={t.valor}>{t.etiqueta}</option>
-            ))}
-          </select>
-        </label>
-
-        <p className="text-xs text-(--color-ink-500)">
-          Se registra en la ubicación actual de la unidad y con la hora de la simulación.
-        </p>
-
-        <button
-          type="button"
-          onClick={registrarAveria}
-          disabled={!unidadAveria.trim() || registrandoAveria}
-          className="w-full flex items-center justify-center gap-2 rounded-lg bg-(--color-brand-500) hover:bg-(--color-brand-600) disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold px-4 py-2 text-sm transition-colors"
-        >
-          {registrandoAveria ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
-          {registrandoAveria ? 'Registrando...' : 'Registrar avería'}
-        </button>
-
-        {avisoAveria && (
-          <p className={`text-[13px] rounded-md px-2.5 py-2 ${avisoAveria.ok ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
-            {avisoAveria.texto}
-          </p>
-        )}
-      </div>
-      </Tarjeta>
-
-
-      {/* ===== Historial de averías: holgura de la carga de cada unidad averiada ===== */}
-      <Tarjeta
-        titulo={`Historial de averías (${historialAverias.length})`}
-        Icono={History}
-        id="tarjeta-historial-averias"
-        insignia={nAveriasSinSocorro > 0
-          ? { texto: `${nAveriasSinSocorro} sin socorro`, tono: 'rojo' }
-          : undefined}
-        abierta={abiertas.has('historial-averias')}
-        onToggle={() => toggleSection('historial-averias')}
-      >
-        <HistorialAveriasPanel averias={historialAverias} />
-      </Tarjeta>
-
-      {/* ===== Resumen de pedidos: avance, etapas y criticidad de lo que falta entregar ===== */}
-      <Tarjeta titulo="Resumen de pedidos" Icono={ClipboardList} id="tarjeta-resumen" insignia={{ texto: `${pctCumplimiento.toFixed(0)} %`, tono: 'verde' }} abierta={abiertas.has('resumen')} onToggle={() => toggleSection('resumen')}>
-        <div className="space-y-3">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 size={18} className="text-green-600" />
-            <span className="font-bold text-(--color-ink-900)">Entregados</span>
-            <span className="ml-auto font-bold text-(--color-brand-500) text-lg">{pctCumplimiento.toFixed(1)} %</span>
-          </div>
-          <div className="w-full bg-gray-200 rounded-full h-2">
-            <div className="bg-(--color-brand-500) h-2 rounded-full" style={{ width: `${pctCumplimiento}%` }}></div>
-          </div>
-          <p className="text-xs text-(--color-ink-500) -mt-1">{entregados} de {totalPedidos} pedidos</p>
-
-          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[13px] text-(--color-ink-500)">
-            <div className="flex justify-between"><span>{ESTADO_PEDIDO_LABEL.REGISTRADO}</span> <span className="font-semibold text-(--color-ink-900)">{porAtender}</span></div>
-            <div className="flex justify-between"><span>{ESTADO_PEDIDO_LABEL.PLANIFICADO}</span> <span className="font-semibold text-(--color-ink-900)">{planificados}</span></div>
-            <div className="flex justify-between"><span>{ESTADO_PEDIDO_LABEL.EN_RUTA}</span> <span className="font-semibold text-(--color-ink-900)">{enRuta}</span></div>
-            <div className="flex justify-between"><span>Reasignados</span> <span className="font-semibold text-(--color-ink-900)">{reasignados}</span></div>
-          </div>
-
-          {/* Criticidad de los pedidos que faltan entregar (semáforo, igual que los pines del mapa) */}
-          <div className="pt-2 border-t border-gray-100">
-            <span className="block text-xs font-semibold text-(--color-ink-500) mb-1.5">Pendientes por criticidad ({activos.length})</span>
-            <div className="grid grid-cols-3 gap-1.5">
-              {CRITICIDAD.map(c => (
-                <div key={c.valor} className="rounded-lg border border-gray-100 px-2 py-1.5 text-center">
-                  <div className="text-base font-bold" style={{ color: c.color }}>{porCriticidad(c.valor)}</div>
-                  <div className="text-[11px] text-(--color-ink-500)">{c.texto}</div>
-                </div>
-              ))}
+    <div className="w-full h-full flex flex-col pr-2">
+      {/* ===== Cabecera fija: alertas + pestañas ===== */}
+      <div className="shrink-0 space-y-2 pb-2">
+        {metricas.instanteColapso && (
+          <div className="bg-red-50 border border-red-300 rounded-xl p-3 text-center">
+            <div className="flex items-center justify-center gap-2 text-red-700 font-bold text-sm">
+              <AlertTriangle size={16} /> Colapso logístico
             </div>
-          </div>
-        </div>
-      </Tarjeta>
-
-      {/* ===== Pedidos en riesgo: los que hay que vigilar para no incumplir el plazo ===== */}
-      <Tarjeta
-        titulo={`Pedidos en riesgo (${enRiesgo.length})`}
-        Icono={Siren}
-        id="tarjeta-riesgo"
-        insignia={{ texto: nCriticos > 0 ? `${nCriticos} ${nCriticos === 1 ? 'crítico' : 'críticos'}` : 'sin críticos', tono: nCriticos > 0 ? 'rojo' : 'gris' }}
-        abierta={abiertas.has('riesgo')}
-        onToggle={() => toggleSection('riesgo')}
-      >
-        {enRiesgo.length === 0 ? (
-          <p className="text-[13px] text-(--color-ink-500) text-center py-2">Ningún pedido en riesgo de incumplir su plazo.</p>
-        ) : (
-          <div className="space-y-1 max-h-56 overflow-y-auto -mx-1 px-1">
-            {enRiesgo.map(p => {
-              const c = CRITICIDAD.find(x => x.valor === p.criticidad);
-              const limite = campo(p, ['fechaHoraLimite', 'fechaLimite', 'plazoLimite', 'horaLimite', 'fechaEntregaLimite']);
-              const esSel = selectedPedidoCodigo === p.codigo;
-              return (
-                <button
-                  key={p.codigo}
-                  type="button"
-                  onClick={() => onSelectPedido(p.codigo)}
-                  title="Clic para resaltar este pedido en el mapa"
-                  className={`w-full flex items-center gap-2 rounded-md border px-1.5 py-1 text-left text-[13px] cursor-pointer transition-colors ${
-                    esSel
-                      ? 'border-(--color-brand-500) bg-(--color-brand-50)/70 ring-1 ring-(--color-brand-500)'
-                      : 'border-transparent hover:bg-gray-50'
-                  }`}
-                >
-                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c?.color }} />
-                  <span className="font-semibold text-(--color-ink-900) w-20 truncate">{p.codigo}</span>
-                  <span className="text-(--color-ink-500) flex-1 truncate">{ESTADO_PEDIDO_LABEL[p.estado] ?? p.estado}</span>
-                  {limite !== undefined && (
-                    <span className="text-[11px] text-(--color-ink-500) shrink-0" title="Plazo límite de entrega">
-                      {new Date(String(limite)).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
-                    </span>
-                  )}
-                  <span className="text-[11px] font-semibold shrink-0 w-16 text-right" style={{ color: c?.color }} title="Tiempo que queda hasta el plazo límite">
-                    {textoHolgura(p.holguraMin) ?? c?.texto}
-                  </span>
-                </button>
-              );
-            })}
+            <p className="text-[13px] text-red-600 mt-1">
+              Un pedido incumplió su plazo. Simulación detenida
+              {typeof metricas.volumenPedidosColapso === 'number' && (
+                <> con {metricas.volumenPedidosColapso} pedido(s) activos en ese instante.</>
+              )}
+            </p>
           </div>
         )}
-      </Tarjeta>
 
-      {/* ===== Vehículos: resumen y lista detallada de UT con semáforo y pedidos ===== */}
-      <Tarjeta titulo={`Unidades de Transporte (${unidades.length})`} Icono={CarIcon} id="tarjeta-vehiculos" insignia={{ texto: `${nEnRutaUT} en ruta`, tono: 'gris' }} abierta={abiertas.has('vehiculos')} onToggle={() => toggleSection('vehiculos')}>
-        <div className="space-y-3">
-          <table className="w-full text-[13px] text-(--color-ink-500) text-center">
-            <thead>
-              <tr className="border-b border-gray-100">
-                <th className="text-left py-1 font-semibold"></th>
-                <th className="py-1 font-semibold">Disponible</th>
-                <th className="py-1 font-semibold">En ruta</th>
-                <th className="py-1 font-semibold" title="Conductor en su hora de alimentación en el almacén: no se le asignan entregas">Refrig.</th>
-                <th className="py-1 font-semibold">Averiada</th>
-                <th className="py-1 font-bold text-(--color-ink-900)">Total</th>
-              </tr>
-            </thead>
-            <tbody>
-              {([
-                ['Auto', 'Autos', aCount],
-                ['Moto', 'Motos', mCount],
-                ['Bicicleta', 'Bicicletas', bCount],
-              ] as const).map(([tipo, etiqueta, c], i) => (
-                <tr key={tipo} className={i < 2 ? 'border-b border-gray-50' : ''}>
-                  <td className="text-left py-1.5" title={etiqueta}>
-                    <MiniVehiculo tipo={tipo} color={CAPAS_VEHICULO.find(v => v.tipo === tipo)?.color ?? '#64748B'} />
-                  </td>
-                  <td>{c.disp}</td><td>{c.ruta}</td><td className={c.refrigerio > 0 ? 'text-sky-700 font-semibold' : ''}>{c.refrigerio}</td><td>{c.ave}</td><td className="font-bold text-(--color-ink-900)">{c.tot}</td>
-                </tr>
+        {/* Franja de alertas: siempre a la vista, cada dato lleva a su tarjeta */}
+        <div className="space-y-2 rounded-xl border border-(--color-line-200) bg-white p-2 shadow-sm">
+          <div className="grid grid-cols-4 gap-1.5">
+            {kpis.map((k) => (
+              <button
+                key={k.etiqueta}
+                type="button"
+                onClick={() => irATarjeta(k.clave)}
+                title={k.ayuda}
+                className={`rounded-lg border px-1.5 py-1.5 text-center transition-opacity hover:opacity-80 ${CLASE_KPI[k.tono]}`}
+              >
+                <div className="text-[15px] font-extrabold leading-tight">{k.valor}</div>
+                <div className="text-[10px] font-semibold leading-tight">{k.etiqueta}</div>
+              </button>
+            ))}
+          </div>
+
+          {/* Filtros activos: así nadie olvida que dejó uno puesto */}
+          {nFiltros > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {chipsFiltros.map((c) => (
+                <span
+                  key={c.clave}
+                  className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700"
+                >
+                  {c.texto}
+                  <button type="button" onClick={c.quitar} aria-label={`Quitar filtro: ${c.texto}`} className="hover:text-blue-900">
+                    ✕
+                  </button>
+                </span>
               ))}
-            </tbody>
-          </table>
+              <button
+                type="button"
+                onClick={() => setFiltros(FILTROS_VACIOS)}
+                className="text-[11px] font-semibold text-(--color-brand-500) hover:underline"
+              >
+                Limpiar filtros
+              </button>
+            </div>
+          )}
+        </div>
 
-          <div className="pt-2 border-t border-gray-100">
-            <ListaUnidadesPanel
-              unidades={unidades}
+        {/* Pestañas */}
+        <div role="tablist" className="flex border-b border-(--color-line-200)">
+          {TABS.map((t) => {
+            const activa = pestana === t.id;
+            const ins = insigniasTab[t.id];
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={activa}
+                onClick={() => setPestana(t.id)}
+                className={`flex-1 flex items-center justify-center gap-1 px-1 py-2 text-[13px] font-bold border-b-2 -mb-px transition-colors ${
+                  activa
+                    ? 'border-(--color-brand-500) text-(--color-brand-500)'
+                    : 'border-transparent text-(--color-ink-500) hover:text-(--color-ink-900)'
+                }`}
+              >
+                {t.etiqueta}
+                {ins && ins.n > 0 && (
+                  <span className={`rounded-full px-1.5 text-[10px] font-bold leading-4 ${CLASE_INSIGNIA[ins.tono]}`}>{ins.n}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ===== Contenido de la pestaña: el scroll vive solo aquí ===== */}
+      <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pt-1 pb-2 scrollbar-thin">
+        {/* ---------- AHORA ---------- */}
+        {pestana === 'ahora' && (
+          <>
+            {/* Pedidos en riesgo: los que hay que vigilar para no incumplir el plazo */}
+            <Tarjeta
+              titulo={`En riesgo (${enRiesgo.length})`}
+              Icono={Siren}
+              id="tarjeta-riesgo"
+              insignia={{ texto: nCriticos > 0 ? `${nCriticos} ${nCriticos === 1 ? 'crítico' : 'críticos'}` : 'sin críticos', tono: nCriticos > 0 ? 'rojo' : 'gris' }}
+              abierta={abiertas.has('riesgo')}
+              onToggle={() => toggleSection('riesgo')}
+            >
+              {enRiesgo.length === 0 ? (
+                <p className="text-[13px] text-(--color-ink-500) text-center py-2">Ningún pedido en riesgo de incumplir su plazo.</p>
+              ) : (
+                <div className="space-y-1 max-h-72 overflow-y-auto -mx-1 px-1">
+                  {enRiesgo.map(p => {
+                    const c = CRITICIDAD.find(x => x.valor === p.criticidad);
+                    const limite = campo(p, ['fechaHoraLimite', 'fechaLimite', 'plazoLimite', 'horaLimite', 'fechaEntregaLimite']);
+                    const esSel = selectedPedidoCodigo === p.codigo;
+                    return (
+                      <button
+                        key={p.codigo}
+                        type="button"
+                        onClick={() => onSelectPedido(p.codigo)}
+                        title="Clic para resaltar este pedido en el mapa"
+                        className={`w-full flex items-center gap-2 rounded-md border px-1.5 py-1 text-left text-[13px] cursor-pointer transition-colors ${
+                          esSel
+                            ? 'border-(--color-brand-500) bg-(--color-brand-50)/70 ring-1 ring-(--color-brand-500)'
+                            : 'border-transparent hover:bg-gray-50'
+                        }`}
+                      >
+                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c?.color }} />
+                        <span className="font-semibold text-(--color-ink-900) w-20 truncate">{p.codigo}</span>
+                        <span className="text-(--color-ink-500) flex-1 truncate">{ESTADO_PEDIDO_LABEL[p.estado] ?? p.estado}</span>
+                        {limite !== undefined && (
+                          <span className="text-[11px] text-(--color-ink-500) shrink-0" title="Plazo límite de entrega">
+                            {new Date(String(limite)).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        )}
+                        <span className="text-[11px] font-semibold shrink-0 w-16 text-right" style={{ color: c?.color }} title="Tiempo que queda hasta el plazo límite">
+                          {textoHolgura(p.holguraMin) ?? c?.texto}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </Tarjeta>
+
+            {/* Averías: registrar + historial en una sola tarjeta */}
+            <Tarjeta
+              titulo="Averías"
+              Icono={Wrench}
+              id="tarjeta-averias"
+              insignia={
+                nAveriasSinSocorro > 0
+                  ? { texto: `${nAveriasSinSocorro} sin socorro`, tono: 'rojo' }
+                  : nAveriadas > 0
+                    ? { texto: `${nAveriadas} ${nAveriadas === 1 ? 'averiada' : 'averiadas'}`, tono: 'ambar' }
+                    : undefined
+              }
+              abierta={abiertas.has('averias')}
+              onToggle={() => toggleSection('averias')}
+            >
+              <div className="space-y-3">
+                <label className="block">
+                  <span className="block text-[13px] font-semibold text-(--color-ink-500) mb-1">Unidad</span>
+                  <select
+                    value={unidadAveria}
+                    onChange={(e) => { setUnidadAveria(e.target.value); setAvisoAveria(null); }}
+                    disabled={registrandoAveria}
+                    className={selectBase}
+                  >
+                    <option value="">Elige una unidad (o selecciónala en el mapa)</option>
+                    {unidadesAveriables.map((u) => (
+                      <option key={u.codigo} value={u.codigo}>{u.codigo} ({u.tipoNombre})</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="block">
+                  <span className="block text-[13px] font-semibold text-(--color-ink-500) mb-1">Tipo de avería</span>
+                  <select
+                    value={tipoAveria}
+                    onChange={(e) => setTipoAveria(e.target.value as TipoAveria)}
+                    disabled={registrandoAveria}
+                    className={selectBase}
+                  >
+                    {TIPOS_AVERIA.map(t => (
+                      <option key={t.valor} value={t.valor}>{t.etiqueta}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <p className="text-xs text-(--color-ink-500)">
+                  Se registra en la ubicación actual de la unidad y con la hora de la simulación.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={registrarAveria}
+                  disabled={!unidadAveria || registrandoAveria}
+                  className="w-full flex items-center justify-center gap-2 rounded-lg bg-(--color-brand-500) hover:bg-(--color-brand-600) disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold px-4 py-2 text-sm transition-colors"
+                >
+                  {registrandoAveria ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+                  {registrandoAveria ? 'Registrando...' : 'Registrar avería'}
+                </button>
+
+                {avisoAveria && (
+                  <p className={`text-[13px] rounded-md px-2.5 py-2 ${avisoAveria.ok ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'}`}>
+                    {avisoAveria.texto}
+                  </p>
+                )}
+
+                {/* Historial: holgura de la carga de cada unidad averiada */}
+                <div className="pt-3 border-t border-gray-100">
+                  <button
+                    type="button"
+                    onClick={() => setVerHistorial((v) => !v)}
+                    aria-expanded={verHistorial}
+                    className="w-full flex items-center gap-2 text-left text-[13px] font-bold text-(--color-ink-900)"
+                  >
+                    <History size={14} className="text-(--color-brand-500) shrink-0" />
+                    <span className="flex-1">Historial ({historialAverias.length})</span>
+                    {nAveriasSinSocorro > 0 && (
+                      <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${CLASE_INSIGNIA.rojo}`}>
+                        {nAveriasSinSocorro} sin socorro
+                      </span>
+                    )}
+                    {verHistorial ? <ChevronUp size={16} className="text-(--color-brand-500)" /> : <ChevronDown size={16} className="text-(--color-ink-500)" />}
+                  </button>
+                  {verHistorial && (
+                    <div className="mt-2">
+                      <HistorialAveriasPanel averias={historialAverias} />
+                    </div>
+                  )}
+                </div>
+              </div>
+            </Tarjeta>
+
+            {/* Eventos: contadores y los 5 últimos eventos del sistema */}
+            <Tarjeta
+              titulo="Eventos"
+              Icono={Radio}
+              id="tarjeta-eventos"
+              insignia={{ texto: String(metricas.bloqueosOcurridos + metricas.averiasOcurridas), tono: 'gris' }}
+              abierta={abiertas.has('eventos')}
+              onToggle={() => toggleSection('eventos')}
+            >
+              <EventosPanel
+                eventos={eventos}
+                bloqueosOcurridos={metricas.bloqueosOcurridos}
+                averiasOcurridas={metricas.averiasOcurridas}
+              />
+            </Tarjeta>
+          </>
+        )}
+
+        {/* ---------- PEDIDOS ---------- */}
+        {pestana === 'pedidos' && (
+          <>
+            {modo === 'operacion' && (
+              <Tarjeta
+                titulo="Agregar pedido"
+                Icono={PackagePlus}
+                id="tarjeta-nuevo-pedido"
+                insignia={porAtender > 0 ? { texto: `${porAtender} por atender`, tono: 'gris' } : undefined}
+                abierta={abiertas.has('nuevo-pedido')}
+                onToggle={() => toggleSection('nuevo-pedido')}
+              >
+                <RegistrarPedidoPanel
+                  ubicacionElegida={ubicacionNuevoPedido}
+                  eligiendoUbicacion={eligiendoUbicacionPedido}
+                  onAlternarElegirUbicacion={onAlternarElegirUbicacionPedido}
+                  onPedidoRegistrado={onPedidoRegistrado}
+                />
+              </Tarjeta>
+            )}
+
+            {/* Resumen de pedidos: avance, etapas y criticidad de lo que falta entregar */}
+            <Tarjeta titulo="Resumen de pedidos" Icono={ClipboardList} id="tarjeta-resumen" insignia={{ texto: `${pctCumplimiento.toFixed(0)} %`, tono: 'verde' }} abierta={abiertas.has('resumen')} onToggle={() => toggleSection('resumen')}>
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 size={18} className="text-green-600" />
+                  <span className="font-bold text-(--color-ink-900)">Entregados</span>
+                  <span className="ml-auto font-bold text-(--color-brand-500) text-lg">{pctCumplimiento.toFixed(1)} %</span>
+                </div>
+                <div className="w-full bg-gray-200 rounded-full h-2">
+                  <div className="bg-(--color-brand-500) h-2 rounded-full" style={{ width: `${pctCumplimiento}%` }}></div>
+                </div>
+                <p className="text-xs text-(--color-ink-500) -mt-1">{entregados} de {totalPedidos} pedidos</p>
+
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[13px] text-(--color-ink-500)">
+                  <div className="flex justify-between"><span>{ESTADO_PEDIDO_LABEL.REGISTRADO}</span> <span className="font-semibold text-(--color-ink-900)">{porAtender}</span></div>
+                  <div className="flex justify-between"><span>{ESTADO_PEDIDO_LABEL.PLANIFICADO}</span> <span className="font-semibold text-(--color-ink-900)">{planificados}</span></div>
+                  <div className="flex justify-between"><span>{ESTADO_PEDIDO_LABEL.EN_RUTA}</span> <span className="font-semibold text-(--color-ink-900)">{enRuta}</span></div>
+                  <div className="flex justify-between"><span>Reasignados</span> <span className="font-semibold text-(--color-ink-900)">{reasignados}</span></div>
+                </div>
+
+                {/* Criticidad de los pedidos que faltan entregar (semáforo, igual que los pines del mapa) */}
+                <div className="pt-2 border-t border-gray-100">
+                  <span className="block text-xs font-semibold text-(--color-ink-500) mb-1.5">Pendientes por criticidad ({activos.length})</span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {CRITICIDAD.map(c => (
+                      <div key={c.valor} className="rounded-lg border border-gray-100 px-2 py-1.5 text-center">
+                        <div className="text-base font-bold" style={{ color: c.color }}>{porCriticidad(c.valor)}</div>
+                        <div className="text-[11px] text-(--color-ink-500)">{c.texto}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </Tarjeta>
+
+            {/* Envíos y productos: UTs, rutas, identificadores de productos y enlace al mapa */}
+            <Tarjeta
+              titulo={`Envíos y productos (${pedidos.length})`}
+              Icono={Package}
+              id="tarjeta-envios"
+              insignia={{ texto: `${enRuta} en ruta`, tono: 'gris' }}
+              abierta={abiertas.has('envios')}
+              onToggle={() => toggleSection('envios')}
+            >
+              <ListaEnviosPanel
+                pedidos={pedidos}
+                rutas={rutasDetalle}
+                selectedPedidoCodigo={selectedPedidoCodigo}
+                selectedProductoId={selectedProductoId}
+                onSelectEnvio={(cod) => onSelectPedido(cod)}
+                onSelectProducto={(codPed, prodId, uCod) => {
+                  onSelectProducto(codPed, prodId, uCod);
+                }}
+              />
+            </Tarjeta>
+          </>
+        )}
+
+        {/* ---------- FLOTA ---------- */}
+        {pestana === 'flota' && (
+          <>
+            <Tarjeta titulo={`Unidades (${unidades.length})`} Icono={CarIcon} id="tarjeta-vehiculos" insignia={{ texto: `${nEnRutaUT} en ruta`, tono: 'gris' }} abierta={abiertas.has('vehiculos')} onToggle={() => toggleSection('vehiculos')}>
+              <div className="space-y-3">
+                <table className="w-full text-[13px] text-(--color-ink-500) text-center">
+                  <thead>
+                    <tr className="border-b border-gray-100">
+                      <th className="text-left py-1 font-semibold"></th>
+                      <th className="py-1 font-semibold">Disp.</th>
+                      <th className="py-1 font-semibold">En ruta</th>
+                      <th className="py-1 font-semibold" title="Conductor en su hora de alimentación en el almacén: no se le asignan entregas">Refrig.</th>
+                      <th className="py-1 font-semibold">Aver.</th>
+                      <th className="py-1 font-bold text-(--color-ink-900)">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {([
+                      ['Auto', 'Autos', aCount],
+                      ['Moto', 'Motos', mCount],
+                      ['Bicicleta', 'Bicicletas', bCount],
+                    ] as const).map(([tipo, etiqueta, c], i) => (
+                      <tr key={tipo} className={i < 2 ? 'border-b border-gray-50' : ''}>
+                        <td className="text-left py-1.5" title={etiqueta}>
+                          <MiniVehiculo tipo={tipo} color={CAPAS_VEHICULO.find(v => v.tipo === tipo)?.color ?? '#64748B'} />
+                        </td>
+                        <td>{c.disp}</td><td>{c.ruta}</td><td className={c.refrigerio > 0 ? 'text-sky-700 font-semibold' : ''}>{c.refrigerio}</td><td>{c.ave}</td><td className="font-bold text-(--color-ink-900)">{c.tot}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+
+                <div className="pt-2 border-t border-gray-100">
+                  <ListaUnidadesPanel
+                    unidades={unidades}
+                    pedidos={pedidos}
+                    rutas={rutas}
+                    rutasDetalle={rutasDetalle}
+                    selectedUnidadCodigo={selectedUnidadCodigo}
+                    onSelectUnidad={onSelectUnidad}
+                    selectedPedidoCodigo={selectedPedidoCodigo}
+                    onSelectPedido={onSelectPedido}
+                    filtroSemaforo={filtros.semaforoUT}
+                    onCambiarFiltroSemaforo={(sem) => setFiltros({ ...filtros, semaforoUT: sem })}
+                    reloj={reloj}
+                    onAveriar={averiarUnidad}
+                  />
+                </div>
+              </div>
+            </Tarjeta>
+
+            {/* Solo aparece cuando hay alguien en refrigerio; el resto del tiempo es un estado más de la lista */}
+            {refrigerios.length > 0 && (
+              <Tarjeta
+                titulo={`En refrigerio (${refrigerios.length})`}
+                Icono={Coffee}
+                id="tarjeta-refrigerio"
+                insignia={{ texto: `${refrigerios.length} comiendo`, tono: 'gris' }}
+                abierta={abiertas.has('refrigerio')}
+                onToggle={() => toggleSection('refrigerio')}
+              >
+                <RefrigeriosPanel refrigerios={refrigerios} />
+              </Tarjeta>
+            )}
+          </>
+        )}
+
+        {/* ---------- ALMACENES ---------- */}
+        {pestana === 'almacenes' && (
+          <div id="tarjeta-almacenes" className="space-y-3">
+            {/* Filtro por semáforo de stock (antes vivía en "Mostrar en el mapa") */}
+            <div className="flex items-center gap-1">
+              {(['TODOS', 'VACIO', 'VERDE', 'AMBAR', 'ROJO'] as const).map((sem) => {
+                const activo = semAlm === sem;
+                return (
+                  <button
+                    key={sem}
+                    type="button"
+                    onClick={() => setFiltros({ ...filtros, semaforoAlmacen: sem })}
+                    className={`flex-1 py-1 rounded text-[11px] font-bold border transition-colors ${
+                      activo
+                        ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
+                        : 'bg-white text-(--color-ink-700) border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    {sem === 'TODOS' ? 'Todos' : sem === 'VACIO' ? 'Vacío' : sem === 'VERDE' ? 'Óptimo' : sem === 'AMBAR' ? 'Medio' : 'Crítico'}
+                  </button>
+                );
+              })}
+            </div>
+            {/* Misma insignia que tenía la tarjeta "Almacenes e Inventario" */}
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold text-(--color-ink-900)">Almacenes e Inventario</span>
+              {(() => {
+                const ins: { texto: string; tono: TonoInsignia } =
+                  nAlmCriticos > 0
+                    ? { texto: `${nAlmCriticos} ${nAlmCriticos === 1 ? 'crítico' : 'críticos'}`, tono: 'rojo' }
+                    : nAlmMedios > 0
+                      ? { texto: `${nAlmMedios} en medio`, tono: 'ambar' }
+                      : { texto: 'óptimo', tono: 'verde' };
+                return (
+                  <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${CLASE_INSIGNIA[ins.tono]}`}>{ins.texto}</span>
+                );
+              })()}
+            </div>
+
+            <ListaAlmacenesPanel
+              almacenes={almacenes}
               pedidos={pedidos}
-              rutas={rutas}
-              rutasDetalle={rutasDetalle}
-              selectedUnidadCodigo={selectedUnidadCodigo}
-              onSelectUnidad={onSelectUnidad}
+              rutas={rutasDetalle}
+              reloj={reloj}
+              filtroSemaforo={filtros.semaforoAlmacen}
+              selectedAlmacenCodigo={selectedAlmacenCodigo}
+              onSelectAlmacen={onSelectAlmacen}
               selectedPedidoCodigo={selectedPedidoCodigo}
               onSelectPedido={onSelectPedido}
-              filtroSemaforo={filtros.semaforoUT}
-              onCambiarFiltroSemaforo={(sem) => setFiltros({ ...filtros, semaforoUT: sem })}
-              reloj={reloj}
             />
           </div>
-        </div>
-      </Tarjeta>
+        )}
 
-      {/* ===== Almacenes: Lista detallada con stock, semáforo y flujos de 4h ===== */}
-      <Tarjeta titulo="Almacenes e Inventario" Icono={Warehouse} id="tarjeta-almacenes" insignia={nAlmCriticos > 0 ? { texto: `${nAlmCriticos} ${nAlmCriticos === 1 ? 'crítico' : 'críticos'}`, tono: 'rojo' } : nAlmMedios > 0 ? { texto: `${nAlmMedios} en medio`, tono: 'ambar' } : { texto: 'óptimo', tono: 'verde' }} abierta={abiertas.has('almacenes')} onToggle={() => toggleSection('almacenes')}>
-        <ListaAlmacenesPanel
-          almacenes={almacenes}
-          pedidos={pedidos}
-          rutas={rutasDetalle}
-          reloj={reloj}
-          filtroSemaforo={filtros.semaforoAlmacen}
-          selectedAlmacenCodigo={selectedAlmacenCodigo}
-          onSelectAlmacen={onSelectAlmacen}
-          selectedPedidoCodigo={selectedPedidoCodigo}
-          onSelectPedido={onSelectPedido}
-        />
-      </Tarjeta>
-
-      {/* ===== Envíos y productos: UTs, rutas, Identificadores de productos y enlace al mapa (Sí4) ===== */}
-      <Tarjeta
-        titulo={`Envíos y productos (${pedidos.length})`}
-        Icono={Package}
-        id="tarjeta-envios"
-        insignia={{ texto: `${enRuta} en ruta`, tono: 'gris' }}
-        abierta={abiertas.has('envios')}
-        onToggle={() => toggleSection('envios')}
-      >
-        <ListaEnviosPanel
-          pedidos={pedidos}
-          rutas={rutasDetalle}
-          selectedPedidoCodigo={selectedPedidoCodigo}
-          selectedProductoId={selectedProductoId}
-          onSelectEnvio={(cod) => onSelectPedido(cod)}
-          onSelectProducto={(codPed, prodId, uCod) => {
-            onSelectProducto(codPed, prodId, uCod);
-          }}
-        />
-      </Tarjeta>
-
-      {/* ===== Costo acumulado (en soles): total, reparto por tipo, km y costo por entrega ===== */}
-      <Tarjeta titulo="Costo acumulado" Icono={IconoSoles} id="tarjeta-costo" insignia={{ texto: formatSoles(costoTotal), tono: 'gris' }} abierta={abiertas.has('costo')} onToggle={() => toggleSection('costo')}>
-        <div className="space-y-3 text-[13px]">
-          <div className="text-center">
-            <div className="text-2xl font-extrabold text-(--color-ink-900)">{formatSoles(costoTotal)}</div>
-            <div className="text-xs text-(--color-ink-500)">{kmTotal.toLocaleString('es-PE', { maximumFractionDigits: 1 })} km recorridos</div>
-          </div>
-
-          <div className="space-y-2">
-            {costos.map(c => (
-              <div key={c.tipo} className="flex items-center gap-2">
-                <MiniVehiculo tipo={c.tipo} color={c.color} />
-                <span className="w-16 text-(--color-ink-700) font-medium">{c.etiqueta}</span>
-                <div className="flex-1 bg-gray-100 rounded-full h-1.5 overflow-hidden">
-                  <div className="h-1.5 rounded-full" style={{ width: costoTotal > 0 ? `${(c.costo / costoTotal) * 100}%` : 0, backgroundColor: c.color }} />
+        {/* ---------- MÁS ---------- */}
+        {pestana === 'mas' && (
+          <>
+            {/* Costo acumulado (en soles): total, reparto por tipo, km y costo por entrega */}
+            <Tarjeta titulo="Costo acumulado" Icono={IconoSoles} id="tarjeta-costo" insignia={{ texto: formatSoles(costoTotal), tono: 'gris' }} abierta={abiertas.has('costo')} onToggle={() => toggleSection('costo')}>
+              <div className="space-y-3 text-[13px]">
+                <div className="text-center">
+                  <div className="text-2xl font-extrabold text-(--color-ink-900)">{formatSoles(costoTotal)}</div>
+                  <div className="text-xs text-(--color-ink-500)">{kmTotal.toLocaleString('es-PE', { maximumFractionDigits: 1 })} km recorridos</div>
                 </div>
-                <span className="w-20 text-right font-semibold text-(--color-ink-900)">{formatSoles(c.costo)}</span>
+
+                <div className="space-y-2">
+                  {costos.map(c => (
+                    <div key={c.tipo} className="flex items-center gap-2">
+                      <MiniVehiculo tipo={c.tipo} color={c.color} />
+                      <span className="w-16 text-(--color-ink-700) font-medium">{c.etiqueta}</span>
+                      <div className="flex-1 bg-gray-100 rounded-full h-1.5 overflow-hidden">
+                        <div className="h-1.5 rounded-full" style={{ width: costoTotal > 0 ? `${(c.costo / costoTotal) * 100}%` : 0, backgroundColor: c.color }} />
+                      </div>
+                      <span className="w-20 text-right font-semibold text-(--color-ink-900)">{formatSoles(c.costo)}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-gray-100">
+                  <div className="rounded-lg bg-gray-50 px-2 py-1.5 text-center">
+                    <div className="font-bold text-(--color-ink-900)">{formatSoles(costoPorEntrega)}</div>
+                    <div className="text-[11px] text-(--color-ink-500)">por pedido entregado</div>
+                  </div>
+                  <div className="rounded-lg bg-gray-50 px-2 py-1.5 text-center">
+                    <div className="font-bold text-(--color-ink-900)">{kmTotal > 0 ? formatSoles(costoTotal / kmTotal) : formatSoles(0)}</div>
+                    <div className="text-[11px] text-(--color-ink-500)">promedio por km</div>
+                  </div>
+                </div>
+                <p className="text-[11px] text-(--color-ink-500)">Tarifa por km: auto S/ 8 · moto S/ 6 · bicicleta S/ 3.</p>
               </div>
-            ))}
-          </div>
+            </Tarjeta>
 
-          <div className="grid grid-cols-2 gap-2 pt-2 border-t border-gray-100">
-            <div className="rounded-lg bg-gray-50 px-2 py-1.5 text-center">
-              <div className="font-bold text-(--color-ink-900)">{formatSoles(costoPorEntrega)}</div>
-              <div className="text-[11px] text-(--color-ink-500)">por pedido entregado</div>
-            </div>
-            <div className="rounded-lg bg-gray-50 px-2 py-1.5 text-center">
-              <div className="font-bold text-(--color-ink-900)">{kmTotal > 0 ? formatSoles(costoTotal / kmTotal) : formatSoles(0)}</div>
-              <div className="text-[11px] text-(--color-ink-500)">promedio por km</div>
-            </div>
-          </div>
-          <p className="text-[11px] text-(--color-ink-500)">Tarifa por km: auto S/ 8 · moto S/ 6 · bicicleta S/ 3.</p>
-        </div>
-      </Tarjeta>
+            {/* Mostrar en el mapa: encender o apagar cada tipo de vehículo y cada almacén */}
+            <Tarjeta
+              titulo="Mostrar en el mapa"
+              Icono={Layers}
+              id="tarjeta-mapa"
+              insignia={nFiltros > 0 ? { texto: `${nFiltros} ${nFiltros === 1 ? 'filtro' : 'filtros'}`, tono: 'ambar' } : undefined}
+              abierta={abiertas.has('mapa')}
+              onToggle={() => toggleSection('mapa')}
+              extra={
+                nOcultos > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setFiltros(FILTROS_VACIOS)}
+                    className="shrink-0 text-xs font-semibold text-(--color-brand-500) hover:underline"
+                    title="Volver a mostrar todo"
+                  >
+                    Ver todo ({nOcultos})
+                  </button>
+                ) : undefined
+              }
+            >
+              {/* Dos columnas: vehículos a la izquierda y almacenes a la derecha */}
+              <div className="grid grid-cols-[1.15fr_1fr] gap-3">
+                <div className="space-y-0.5">
+                  <TituloGrupo titulo="Vehículos" />
+                  {CAPAS_VEHICULO.map(({ capa, etiqueta, tipo, color }) => (
+                    <FilaCapa
+                      key={capa}
+                      etiqueta={etiqueta}
+                      detalle={`${unidades.filter((u) => u.tipoNombre === capa).length}`}
+                      icono={<MiniVehiculo tipo={tipo} color={color} />}
+                      visible={visible(capa)}
+                      onAlternar={() => setFiltros(alternarCapa(filtros, capa))}
+                    />
+                  ))}
+                </div>
 
+                <div className="space-y-0.5">
+                  <TituloGrupo titulo="Almacenes" />
+                  {almacenes.map((alm) => {
+                    const d = datosAlmacen(alm);
+                    return (
+                      <FilaCapa
+                        key={alm.codigo}
+                        etiqueta={d.nombre}
+                        icono={<MiniBodega letra={d.letra} color={d.color} />}
+                        visible={visible(capaAlmacen(alm))}
+                        onAlternar={() => setFiltros(alternarCapa(filtros, capaAlmacen(alm)))}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            </Tarjeta>
+          </>
+        )}
+      </div>
     </div>
   );
 };
