@@ -407,12 +407,13 @@ public class PedidoAcceptanceTest {
     @DisplayName("CP-PED-075: Cargar archivo de pedidos (200 OK)")
     void testCP_PED_075_CargarArchivoPedidos() throws Exception {
         when(pedidoService.cargarArchivoPedidos("/datos/ventas.202610.txt"))
-                .thenReturn(List.of(pedidoMock));
+                .thenReturn(com.paqrap.logistics.pedidos.dto.ResultadoCargaPedidosDTO.builder()
+                        .registrados(List.of(pedidoMock)).registradosAhora(1).build());
 
         mockMvc.perform(post("/api/pedidos/cargar?rutaArchivo=/datos/ventas.202610.txt"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$", hasSize(1)))
-                .andExpect(jsonPath("$[0].codigo", is(pedidoMock.getCodigo())));
+                .andExpect(jsonPath("$.registrados", hasSize(1)))
+                .andExpect(jsonPath("$.registrados[0].codigo", is(pedidoMock.getCodigo())));
     }
 
     @Test
@@ -428,12 +429,13 @@ public class PedidoAcceptanceTest {
         when(archivoStorageService.guardar(any(), eq("pedidos")))
                 .thenReturn("/tmp/paqrap_uploads/pedidos/123-ventas202610.txt");
         when(pedidoService.cargarArchivoPedidos("/tmp/paqrap_uploads/pedidos/123-ventas202610.txt"))
-                .thenReturn(List.of(pedidoMock));
+                .thenReturn(com.paqrap.logistics.pedidos.dto.ResultadoCargaPedidosDTO.builder()
+                        .registrados(List.of(pedidoMock)).registradosAhora(1).build());
 
         mockMvc.perform(multipart("/api/pedidos/subir-archivo")
                         .file(file))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$", hasSize(1)))
-                .andExpect(jsonPath("$[0].codigo", is(pedidoMock.getCodigo())));
+                .andExpect(jsonPath("$.registrados", hasSize(1)))
+                .andExpect(jsonPath("$.registrados[0].codigo", is(pedidoMock.getCodigo())));
     }
 }

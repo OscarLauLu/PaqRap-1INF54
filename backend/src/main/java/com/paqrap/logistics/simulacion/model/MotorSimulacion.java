@@ -4,7 +4,6 @@ import com.paqrap.logistics.almacen.model.AlmacenIntermedio;
 import com.paqrap.logistics.almacen.repository.AlmacenRepository;
 import com.paqrap.logistics.flota.model.Averia;
 import com.paqrap.logistics.flota.model.EstadoOperativo;
-import com.paqrap.logistics.flota.model.Turno;
 import com.paqrap.logistics.flota.model.UnidadTransporte;
 import com.paqrap.logistics.flota.repository.AveriaRepository;
 import com.paqrap.logistics.flota.repository.UnidadTransporteRepository;
@@ -66,8 +65,6 @@ public class MotorSimulacion {
     private final com.paqrap.logistics.planificacion.service.RegistroRescates registroRescates;
     private final com.paqrap.logistics.redvial.model.RedVial redVial;
 
-    /** Último mes cuyos bloqueos ya se cargaron en la operación diaria */
-    private java.time.YearMonth mesBloqueosCargado;
 
     /** Unidades puestas en EN_MANTENIMIENTO por el plan preventivo (para devolverlas a DISPONIBLE). */
     private final java.util.Set<String> enMantenimientoPorPlan = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -77,9 +74,17 @@ public class MotorSimulacion {
 
     private ScheduledExecutorService executorService;
     @Getter @Setter
-    private List<Pedido> pedidosProgramados = new ArrayList<>();
+    private volatile List<Pedido> pedidosProgramados = new ArrayList<>();
     @Getter @Setter
-    private List<Bloqueo> bloqueosProgramados = new ArrayList<>();
+    private volatile List<Bloqueo> bloqueosProgramados = new ArrayList<>();
+    /**
+     * Protege las colas de pedidos y bloqueos programados: el ciclo del motor las recorre cada 0,5 s y
+     * Registro (otro hilo, una petición HTTP) les agrega lo cargado desde un archivo. Quien agrega arma una
+     * lista nueva y cambia la referencia; quien recorre usa la que tenía.
+     */
+    private final Object lockProgramados = new Object();
+    /** Bloqueos registrados desde Registro: sobreviven a un reinicio de la operación (el archivo mensual se recarga). */
+    private volatile List<Bloqueo> bloqueosDeRegistro = new ArrayList<>();
     @Getter @Setter
     private List<Averia> averiasProgramadas = new ArrayList<>();
 
@@ -128,11 +133,120 @@ public class MotorSimulacion {
     // Último bloque de tiempo simulado en el que se planificó: evita planificar muchas veces dentro
     // del mismo minuto en tiempo real (a 1x, el minuto 0 dura 60 s y el ciclo pasa por él 120 veces)
     private LocalDateTime ultimaHoraPlanificada;
+    /** Entró un pedido: se planifica en el siguiente paso, sin esperar al próximo bloque */
+    private volatile boolean planificacionPendiente;
+
+    /** Operación diaria: pide planificar apenas se registra un pedido. */
+    public void solicitarPlanificacion() {
+        planificacionPendiente = true;
+    }
     @Getter
     private double factorBase = 1.0;
 
+    /** Día de la última recarga de los almacenes intermedios (la recarga ocurre una vez por día). */
+    private java.time.LocalDate ultimaFechaRecarga;
+
+    /** Avisos breves para el mapa (averías, rescates, bloqueos, planificación...). */
+    @Getter
+    private final RegistroEventos eventos = new RegistroEventos();
+    /** Pedidos ya avisados por haber superado su plazo (se avisa una sola vez por pedido). */
+    private final java.util.Set<String> pedidosAvisadosFueraDePlazo = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Averías ya avisadas en el mapa. */
+    private final java.util.Set<String> averiasAvisadas = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Refrigerio de cada conductor (RF-44): solo en el almacén, sin entregas pendientes. */
+    @Getter
+    private final com.paqrap.logistics.flota.model.ControlRefrigerios refrigerios = new com.paqrap.logistics.flota.model.ControlRefrigerios();
+    private final HistorialAverias historialAverias = new HistorialAverias();
+    /** Carga reservada en intermedios por rutas que aún no salen: el stock visible baja al partir el vehículo */
+    @Getter
+    private final ReservasSalida reservasSalida = new ReservasSalida();
+
     public boolean esModoOperacion() {
         return "OPERACION".equalsIgnoreCase(modo);
+    }
+
+    /**
+     * Operación diaria: deja pedidos cargados desde Registro (archivo) para que entren al sistema
+     * exactamente a su hora de registro, como si el cliente los hiciera en ese momento.
+     */
+    public void programarPedidos(List<Pedido> pedidos) {
+        if (pedidos == null || pedidos.isEmpty()) return;
+        synchronized (lockProgramados) {
+            List<Pedido> cola = new ArrayList<>(pedidosProgramados);
+            cola.addAll(pedidos);
+            pedidosProgramados = cola;
+        }
+        log.info("Operación diaria: {} pedidos programados para entrar a su hora de registro", pedidos.size());
+    }
+
+    /**
+     * Hora de la operación diaria: la del reloj del motor si está corriendo (o en pausa); si no, la del
+     * servidor (zona de Lima), que es la misma que tomará el reloj al arrancar.
+     */
+    public LocalDateTime instanteOperacion() {
+        if ((estado == EstadoEjecucion.EN_EJECUCION || estado == EstadoEjecucion.PAUSADA) && reloj.getInstanteActual() != null) {
+            return reloj.getInstanteActual();
+        }
+        return LocalDateTime.now(java.time.ZoneId.of("America/Lima"));
+    }
+
+    /**
+     * Operación diaria, al arrancar: los pedidos que quedaron PROGRAMADO en la BD (cargados desde un archivo
+     * antes de un reinicio) vuelven a la cola para entrar a su hora; los que ya vencieron se cancelan.
+     */
+    private void recuperarPedidosProgramados(LocalDateTime ahora) {
+        try {
+            List<Pedido> recuperados = new ArrayList<>();
+            transactionTemplate.executeWithoutResult(st -> {
+                for (Pedido p : pedidoRepository.findByEstado(com.paqrap.logistics.pedidos.model.EstadoPedido.PROGRAMADO)) {
+                    if (p.getPlazoLimiteEntrega() != null && !p.getPlazoLimiteEntrega().isAfter(ahora)) {
+                        p.setEstado(com.paqrap.logistics.pedidos.model.EstadoPedido.CANCELADO);
+                        pedidoRepository.save(p);
+                    } else {
+                        recuperados.add(p);
+                    }
+                }
+            });
+            synchronized (lockProgramados) {
+                java.util.Set<Long> ya = new java.util.HashSet<>();
+                pedidosProgramados.forEach(p -> { if (p.getId() != null) ya.add(p.getId()); });
+                List<Pedido> cola = new ArrayList<>(pedidosProgramados);
+                recuperados.stream().filter(p -> !ya.contains(p.getId())).forEach(cola::add);
+                pedidosProgramados = cola;
+            }
+            log.info("Operación diaria: {} pedidos programados recuperados de la BD", recuperados.size());
+        } catch (Exception e) {
+            log.warn("No se pudieron recuperar los pedidos programados: {}", e.getMessage());
+        }
+    }
+
+    /** Identifica un bloqueo por su ventana y sus nodos, para no cargarlo dos veces. */
+    private static String claveBloqueo(Bloqueo b) {
+        return b.getFechaHoraInicio() + "|" + b.getFechaHoraFin() + "|"
+                + (b.getCoordenadasNodos() != null ? b.getCoordenadasNodos().replace(" ", "") : "");
+    }
+
+    /** Pedidos cargados para más tarde que aún no llegan a su hora de registro. */
+    public List<Pedido> pedidosPorLlegar() {
+        return List.copyOf(pedidosProgramados);
+    }
+
+    /**
+     * Operación diaria: bloqueos registrados desde Registro (archivo o formulario). El motor los activa al
+     * empezar (replanificando las rutas que los cruzan) y los desactiva al terminar, igual que los del
+     * archivo mensual de la municipalidad.
+     */
+    public void programarBloqueos(List<Bloqueo> bloqueos) {
+        if (bloqueos == null || bloqueos.isEmpty()) return;
+        bloqueos.forEach(redVial::aplicarBloqueo);   // el ruteo respeta su ventana de tiempo
+        synchronized (lockProgramados) {
+            List<Bloqueo> cola = new ArrayList<>(bloqueosProgramados);
+            cola.addAll(bloqueos);
+            bloqueosProgramados = cola;
+            List<Bloqueo> deRegistro = new ArrayList<>(bloqueosDeRegistro);
+            deRegistro.addAll(bloqueos);
+            bloqueosDeRegistro = deRegistro;
+        }
     }
 
     /**
@@ -193,6 +307,7 @@ public class MotorSimulacion {
 
         // Las rutas de corridas anteriores que quedaron sin completar se cierran, porque si no el
         // ciclo las sigue procesando cada medio segundo y la simulación se vuelve cada vez más lenta
+        final boolean operacion = esModoOperacion();
         try {
             transactionTemplate.executeWithoutResult(status -> {
                 rutaRepository.findAll().stream()
@@ -201,13 +316,43 @@ public class MotorSimulacion {
                             r.setEstado(EstadoRuta.COMPLETADA);
                             rutaRepository.save(r);
                         });
-                // Limpiar pedidos activos de corridas anteriores para evitar colapso falso e inmediato en segundo 0
                 pedidoRepository.findAll().stream()
-                        .filter(p -> p.getEstado() != null && !p.getEstado().esFinal())
+                        .filter(p -> p.getEstado() != null && p.getEstado().esVigente())
                         .forEach(p -> {
-                            p.setEstado(com.paqrap.logistics.pedidos.model.EstadoPedido.CANCELADO);
-                            pedidoRepository.save(p);
+                            if (operacion) {
+                                // Operación diaria: son pedidos reales de clientes y NO se cancelan al
+                                // reiniciar. Los que iban en una ruta recién cerrada vuelven a planificarse.
+                                if (p.getEstado() != com.paqrap.logistics.pedidos.model.EstadoPedido.REGISTRADO) {
+                                    p.setEstado(com.paqrap.logistics.pedidos.model.EstadoPedido.REGISTRADO);
+                                    p.setRutaAsignadaId(null);
+                                    p.setUnidadAsignadaId(null);
+                                    pedidoRepository.save(p);
+                                }
+                            } else {
+                                // Simulación: se limpian los pedidos de corridas anteriores para evitar un
+                                // colapso falso e inmediato en el segundo 0
+                                p.setEstado(com.paqrap.logistics.pedidos.model.EstadoPedido.CANCELADO);
+                                pedidoRepository.save(p);
+                            }
                         });
+                if (operacion) {
+                    // Sus rutas se cerraron: la flota vuelve a partir del almacén central, como al inicio de
+                    // cualquier escenario. Una unidad averiada se queda donde está.
+                    com.paqrap.logistics.redvial.model.Ubicacion central = almacenRepository.findAll().stream()
+                            .filter(al -> al instanceof com.paqrap.logistics.almacen.model.AlmacenCentral)
+                            .map(com.paqrap.logistics.almacen.model.Almacen::getUbicacion)
+                            .findFirst().orElse(new com.paqrap.logistics.redvial.model.Ubicacion(27, 14));
+                    unidadRepository.findAll().stream()
+                            .filter(u -> u.getEstadoOperativo() != EstadoOperativo.AVERIADA)
+                            .forEach(u -> {
+                                if (u.getEstadoOperativo() == EstadoOperativo.EN_RUTA) {
+                                    u.setEstadoOperativo(EstadoOperativo.DISPONIBLE);
+                                }
+                                u.setUbicacionActual(new com.paqrap.logistics.redvial.model.Ubicacion(central.getPosX(), central.getPosY()));
+                                u.setCargaActual(0);
+                                unidadRepository.save(u);
+                            });
+                }
             });
         } catch (Exception e) {
             log.warn("No se pudieron cerrar las rutas o pedidos de corridas anteriores: {}", e.getMessage());
@@ -232,7 +377,12 @@ public class MotorSimulacion {
         this.instanteColapsoDetectado = null;
         this.volumenPedidosColapsoDetectado = null;
         this.ultimaHoraPlanificada = null;
-        LocalDateTime inicioSim = (parametros != null && parametros.getFechaHoraInicio() != null)
+        this.ultimaFechaRecarga = null;
+        // La operación diaria siempre corre en la hora actual de Lima (no se elige fecha ni hora);
+        // las simulaciones arrancan en la fecha configurada
+        LocalDateTime inicioSim = operacion
+                ? LocalDateTime.now(java.time.ZoneId.of("America/Lima")).truncatedTo(ChronoUnit.SECONDS)
+                : (parametros != null && parametros.getFechaHoraInicio() != null)
                 ? parametros.getFechaHoraInicio()
                 : java.time.LocalDate.now(java.time.ZoneId.of("America/Lima")).atStartOfDay();
         double factorAceleracion;
@@ -256,13 +406,59 @@ public class MotorSimulacion {
         }
         this.factorBase = factorAceleracion;
         reloj.inicializar(inicioSim, factorAceleracion);
+        eventos.limpiar();
+        pedidosAvisadosFueraDePlazo.clear();
+        averiasAvisadas.clear();
+        refrigerios.limpiar();
+        historialAverias.limpiar();
+        reservasSalida.limpiar();
+        eventos.registrar(inicioSim, "INICIO", operacion
+                ? "Operación día a día en marcha."
+                : "Simulación iniciada: " + escenario.getDescripcion() + ".");
 
         // Operación diaria: los pedidos entran por Registro, pero los bloqueos los planifica la
         // municipalidad por mes (FAQ 7): se cargan del archivo del mes en curso y al cambiar de mes
         if (esModoOperacion()) {
-            bloqueosProgramados = new ArrayList<>();
-            mesBloqueosCargado = null;
-            cargarBloqueosOperacionHasta(java.time.YearMonth.from(inicioSim));
+            // Se empieza con todos los bloqueos guardados inactivos: los vigentes se vuelven a activar en el
+            // primer paso (los de Registro desde su cola, los del mes al recargar su archivo). Si no, los
+            // activados en una corrida anterior quedaban "activos" para siempre en el mapa.
+            try {
+                transactionTemplate.executeWithoutResult(st -> bloqueoRepository.findAll().stream()
+                        .filter(Bloqueo::isActivo)
+                        .forEach(b -> {
+                            b.desactivar();
+                            bloqueoRepository.save(b);
+                        }));
+            } catch (Exception e) {
+                log.warn("No se pudieron reiniciar los bloqueos guardados: {}", e.getMessage());
+            }
+            // Los bloqueos guardados en la BD que aún no terminan (los registrados desde Registro antes de un
+            // reinicio del backend) vuelven a la cola: si no, quedaban guardados pero el motor nunca los activaba
+            List<Bloqueo> guardadosVigentes = new ArrayList<>();
+            try {
+                transactionTemplate.executeWithoutResult(st -> bloqueoRepository.findAll().stream()
+                        .filter(b -> b.getFechaHoraFin() != null && b.getFechaHoraFin().isAfter(inicioSim))
+                        .forEach(guardadosVigentes::add));
+            } catch (Exception e) {
+                log.warn("No se pudieron leer los bloqueos guardados: {}", e.getMessage());
+            }
+            synchronized (lockProgramados) {
+                bloqueosDeRegistro.forEach(Bloqueo::desactivar);
+                List<Bloqueo> cola = new ArrayList<>(bloqueosDeRegistro);
+                java.util.Set<String> claves = new java.util.HashSet<>();
+                cola.forEach(b -> claves.add(claveBloqueo(b)));
+                for (Bloqueo b : guardadosVigentes) {
+                    if (claves.add(claveBloqueo(b))) {
+                        b.desactivar();
+                        redVial.aplicarBloqueo(b);
+                        cola.add(b);
+                    }
+                }
+                bloqueosProgramados = cola;
+            }
+            log.info("Operación diaria: {} bloqueos vigentes o futuros recuperados de la BD", guardadosVigentes.size());
+            // Operación diaria: solo cuentan los bloqueos que registra el operador (Registro o archivo
+            // subido). Los archivos mensuales oficiales de datos/ no se cargan solos; las simulaciones sí.
         }
 
         // Solo entran a la simulación los pedidos registrados DESDE la fecha de inicio elegida.
@@ -271,8 +467,20 @@ public class MotorSimulacion {
         // cientos de pedidos a la vez y el motor se quedaría trabado sin avanzar el reloj.
         final LocalDateTime desde = inicioSim;
         int totalAntes = pedidosProgramados.size();
-        pedidosProgramados = new ArrayList<>(pedidosProgramados);
-        pedidosProgramados.removeIf(p -> p.getFechaHoraRegistro() != null && p.getFechaHoraRegistro().isBefore(desde));
+        if (operacion) {
+            recuperarPedidosProgramados(desde);
+        }
+        synchronized (lockProgramados) {
+            List<Pedido> cola = new ArrayList<>(pedidosProgramados);
+            if (operacion) {
+                // Operación diaria: los pedidos cargados desde Registro para más tarde siguen en la cola;
+                // solo se descartan los que ya vencieron (no se pueden cumplir)
+                cola.removeIf(p -> p.getPlazoLimiteEntrega() != null && !p.getPlazoLimiteEntrega().isAfter(desde));
+            } else {
+                cola.removeIf(p -> p.getFechaHoraRegistro() != null && p.getFechaHoraRegistro().isBefore(desde));
+            }
+            pedidosProgramados = cola;
+        }
         log.info("Pedidos considerados desde {}: {} (se omitieron {} anteriores al inicio)",
                 desde, pedidosProgramados.size(), totalAntes - pedidosProgramados.size());
 
@@ -299,7 +507,15 @@ public class MotorSimulacion {
         if (estado != EstadoEjecucion.EN_EJECUCION) return;
 
         // Avanza según el tiempo real transcurrido, escalado por el factor de aceleración del escenario.
-        reloj.avanzar(avanceTiempoReal);
+        if (esModoOperacion()) {
+            // La operación diaria no es una simulación: su reloj ES la hora real de Lima. Si se sumaran
+            // 0,5 s por ciclo, cada ciclo lento (p. ej. con la BD MySQL remota) la dejaría atrasada
+            // respecto al reloj real y los pedidos entrarían a destiempo.
+            LocalDateTime real = LocalDateTime.now(java.time.ZoneId.of("America/Lima"));
+            if (real.isAfter(reloj.getInstanteActual())) reloj.setInstanteActual(real);
+        } else {
+            reloj.avanzar(avanceTiempoReal);
+        }
         LocalDateTime instanteActual = reloj.getInstanteActual();
 
         // --- Transacción 1: Procesar eventos (nuevos pedidos, bloqueos, averías) ---
@@ -325,6 +541,13 @@ public class MotorSimulacion {
             log.error("Error atendiendo averías en instante {}: {}", instanteActual, e.getMessage());
         }
 
+        // --- Refrigerio de los conductores que están libres en el almacén (RF-44) ---
+        try {
+            transactionTemplate.executeWithoutResult(status -> atenderRefrigerios(instanteActual));
+        } catch (Exception e) {
+            log.error("Error atendiendo refrigerios en instante {}: {}", instanteActual, e.getMessage());
+        }
+
         if (estado != EstadoEjecucion.EN_EJECUCION) return;
 
         // --- Transacción 2: Movimientos de flota y entregas ---
@@ -341,13 +564,22 @@ public class MotorSimulacion {
         // --- Transacción 3: Planificación de rutas, una vez por bloque de tiempo simulado ---
         try {
             LocalDateTime bloqueActual = esModoOperacion()
-                    ? instanteActual.truncatedTo(ChronoUnit.MINUTES).withMinute(instanteActual.getMinute() / 5 * 5)
+                    ? instanteActual.truncatedTo(ChronoUnit.MINUTES)   // cada minuto, para quien va volviendo
                     : instanteActual.truncatedTo(ChronoUnit.HOURS);
-            if (ultimaHoraPlanificada == null || bloqueActual.isAfter(ultimaHoraPlanificada)) {
+            if (planificacionPendiente || ultimaHoraPlanificada == null || bloqueActual.isAfter(ultimaHoraPlanificada)) {
+                planificacionPendiente = false;
                 ultimaHoraPlanificada = bloqueActual;
+                refrigerios.setSalidaInmediata(esModoOperacion());
                 transactionTemplate.executeWithoutResult(status -> {
-                    List<Ruta> nuevasRutas = planificador.ejecutarCicloPlanificacion(instanteActual);
+                    List<Ruta> nuevasRutas = planificador.ejecutarCicloPlanificacion(instanteActual, refrigerios);
+                    for (Ruta r : nuevasRutas) {
+                        reservasSalida.reservar(r, r.getAlmacenOrigen(), r.getParadas().stream()
+                                .mapToInt(p -> p.getPedido() != null ? p.getPedido().getCantidadUnidades() : 0).sum());
+                    }
                     registrarCostosYRutas(nuevasRutas);
+                    avisarPlanificacion(instanteActual, nuevasRutas);
+                    avisarDesvios(instanteActual, planificador.getUltimosDesvios());
+                    avisarPedidosFueraDePlazo(instanteActual);
                 });
             }
         } catch (Exception e) {
@@ -361,13 +593,19 @@ public class MotorSimulacion {
             log.error("Error actualizando la carga de los vehículos en instante {}: {}", instanteActual, e.getMessage());
         }
 
-        // Recarga diaria de almacenes intermedios a las 23:59:59 (RF-20)
+        // Recarga diaria de almacenes intermedios a las 23:59:59 (RF-20): una sola vez por día, en el
+        // primer paso del día siguiente (con aceleración un paso puede saltarse el segundo 23:59:59).
+        // Antes se recargaba en cada paso entre 23:50 y 23:59, y el stock no bajaba en esos 10 minutos.
         try {
-            LocalTime hora = reloj.horaSimulada();
-            if (hora.getHour() == 23 && hora.getMinute() >= 50) {
+            java.time.LocalDate hoy = instanteActual.toLocalDate();
+            if (ultimaFechaRecarga == null) {
+                ultimaFechaRecarga = hoy;
+            } else if (hoy.isAfter(ultimaFechaRecarga)) {
+                ultimaFechaRecarga = hoy;
                 transactionTemplate.executeWithoutResult(status -> {
                     ejecutarRecargaDiaria();
                 });
+                eventos.registrar(instanteActual, "RECARGA", "Almacenes intermedios recargados a 1,000 unidades (recarga diaria).");
             }
         } catch (Exception e) {
             log.error("Error en recarga diaria: {}", e.getMessage());
@@ -388,6 +626,7 @@ public class MotorSimulacion {
         if (escenarioActual == TipoEscenario.COLAPSO_LOGISTICO && detectarColapso()) {
             this.instanteColapsoDetectado = instanteActual;
             this.volumenPedidosColapsoDetectado = contarPedidosActivos();
+            eventos.registrar(instanteActual, "COLAPSO", "Colapso logístico: un pedido incumplió su plazo límite.");
             log.warn("¡COLAPSO LOGÍSTICO DETECTADO en el instante {}! Pedidos activos al momento del colapso: {}",
                     instanteActual, volumenPedidosColapsoDetectado);
             detener();
@@ -401,19 +640,41 @@ public class MotorSimulacion {
     public void procesarEventos(LocalDateTime instante) {
         if (instante == null) return;
 
-        if (esModoOperacion()) {
-            cargarBloqueosOperacionHasta(java.time.YearMonth.from(instante));
-        }
-
         // 1. Ingreso de nuevos pedidos según hora simulada
         List<Pedido> entrantes = new ArrayList<>();
+        List<Pedido> vencidos = new ArrayList<>();
         for (Pedido p : pedidosProgramados) {
             if (p.getFechaHoraRegistro() != null && !p.getFechaHoraRegistro().isAfter(instante)) {
-                entrantes.add(p);
+                // Operación diaria: un pedido programado cuyo plazo ya pasó (p. ej. la operación estuvo
+                // detenida) no se registra: no aparecería a tiempo en el mapa ni podría cumplirse
+                boolean vencido = esModoOperacion() && p.getPlazoLimiteEntrega() != null
+                        && !p.getPlazoLimiteEntrega().isAfter(instante);
+                (vencido ? vencidos : entrantes).add(p);
             }
+        }
+        if (!vencidos.isEmpty()) {
+            log.warn("Operación diaria: {} pedidos programados se descartan porque su plazo ya venció", vencidos.size());
+        }
+        // Los vencidos guardados como PROGRAMADO se cancelan en la BD (no pueden cumplirse)
+        for (Pedido p : vencidos) {
+            if (p.getId() == null) continue;
+            pedidoRepository.findById(p.getId())
+                    .filter(g -> g.getEstado() == com.paqrap.logistics.pedidos.model.EstadoPedido.PROGRAMADO)
+                    .ifPresent(g -> {
+                        g.setEstado(com.paqrap.logistics.pedidos.model.EstadoPedido.CANCELADO);
+                        pedidoRepository.save(g);
+                    });
         }
         for (Pedido p : entrantes) {
             try {
+                if (p.getId() != null) {
+                    // Pedido guardado como PROGRAMADO: si el operador lo canceló o borró mientras esperaba, no entra
+                    var guardado = pedidoRepository.findById(p.getId());
+                    if (guardado.isEmpty() || guardado.get().getEstado() != com.paqrap.logistics.pedidos.model.EstadoPedido.PROGRAMADO) {
+                        continue;
+                    }
+                    p.setEstado(com.paqrap.logistics.pedidos.model.EstadoPedido.REGISTRADO);
+                }
                 if (p.getCliente() != null && p.getCliente().getIdCliente() != null) {
                     String cId = p.getCliente().getIdCliente();
                     com.paqrap.logistics.pedidos.model.Cliente clienteExistente = clienteRepository.findById(cId).orElse(null);
@@ -430,11 +691,19 @@ public class MotorSimulacion {
                 }
                 pedidoRepository.save(p);
                 totalPedidosIngresados++;
+                planificacionPendiente = true;
             } catch (Exception e) {
                 log.warn("Error al guardar pedido {}: {}", p.getCodigo(), e.getMessage());
             }
         }
-        pedidosProgramados.removeAll(entrantes);
+        if (!entrantes.isEmpty() || !vencidos.isEmpty()) {
+            synchronized (lockProgramados) {
+                List<Pedido> cola = new ArrayList<>(pedidosProgramados);
+                cola.removeAll(entrantes);
+                cola.removeAll(vencidos);
+                pedidosProgramados = cola;
+            }
+        }
 
         // 2. Activación / desactivación de bloqueos (RF-11)
         for (Bloqueo b : bloqueosProgramados) {
@@ -443,6 +712,7 @@ public class MotorSimulacion {
                 bloqueoRepository.save(b);
                 bloqueosOcurridos++;
                 planificador.replanificarPorBloqueo(b);
+                eventos.registrar(instante, "BLOQUEO", textoBloqueo(b));
             } else if (!b.estaVigente(instante) && b.isActivo()) {
                 b.desactivar();
                 bloqueoRepository.save(b);
@@ -478,6 +748,10 @@ public class MotorSimulacion {
         for (Averia a : activas) {
             UnidadTransporte u = a.getUnidad();
             if (u == null || a.getFechaHoraEvento() == null) continue;
+            if (averiasAvisadas.add(a.getCodigo())) {
+                historialAverias.registrar(a, enCurso.get(u.getCodigo()));
+                eventos.registrar(instante, "AVERIA", textoAveria(u.getCodigo(), a));
+            }
             // Rescate: una unidad libre o que regresa va a trasvasar la carga (una vez por avería)
             if (!registroRescates.tieneRescate(a.getCodigo())) {
                 Ruta rescate = com.paqrap.logistics.planificacion.model.PlanificadorTrasvase.planificar(
@@ -495,6 +769,9 @@ public class MotorSimulacion {
                     });
                     unidadRepository.save(guardada.getUnidadTransporte());
                     registrarCostosYRutas(List.of(guardada));
+                    eventos.registrar(instante, "RESCATE", "Vehículo " + guardada.getUnidadTransporte().getCodigo()
+                            + " va a socorrer a " + u.getCodigo() + " (trasvase de "
+                            + rescate.getRescate().getCantidadProductos() + " paquetes).");
                     log.info("{} va a rescatar {} paquetes de {} (trasvase {} a {})",
                             guardada.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
                             u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());
@@ -507,6 +784,8 @@ public class MotorSimulacion {
             List<com.paqrap.logistics.planificacion.model.ParadaRuta> liberadas = new ArrayList<>();
             AtencionAverias.Cambio cambio = AtencionAverias.avanzar(a, u, ruta, instante, central, liberadas);
             if (cambio == AtencionAverias.Cambio.NINGUNO) continue;
+            eventos.registrar(instante, cambio == AtencionAverias.Cambio.REINCORPORADA ? "REINCORPORACION" : "AVERIA",
+                    textoCambioAveria(u.getCodigo(), cambio));
             for (com.paqrap.logistics.planificacion.model.ParadaRuta p : liberadas) {
                 if (p.getPedido() != null) pedidoRepository.save(p.getPedido());
                 paradaRutaRepository.delete(p);
@@ -551,12 +830,14 @@ public class MotorSimulacion {
      */
     private void aplicarMantenimiento(LocalDateTime instante) {
         if (planMantenimiento == null || instante == null) return;
+        planMantenimiento.refrescarDesdeBd();
         for (UnidadTransporte u : unidadRepository.findAll()) {
             boolean enPlan = planMantenimiento.estaEnMantenimiento(u.getCodigo(), instante);
             if (enPlan && u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE) {
                 u.setEstadoOperativo(EstadoOperativo.EN_MANTENIMIENTO);
                 unidadRepository.save(u);
                 enMantenimientoPorPlan.add(u.getCodigo());
+                eventos.registrar(instante, "MANTENIMIENTO", "Vehículo " + u.getCodigo() + " entra a mantenimiento preventivo hoy.");
                 log.info("Unidad {} en mantenimiento preventivo el {}", u.getCodigo(), instante.toLocalDate());
             } else if (!enPlan && enMantenimientoPorPlan.remove(u.getCodigo())
                     && u.getEstadoOperativo() == EstadoOperativo.EN_MANTENIMIENTO) {
@@ -567,33 +848,12 @@ public class MotorSimulacion {
     }
 
     /**
-     * Operación diaria: carga los bloqueos oficiales de cada mes pendiente hasta {@code objetivo} y los
-     * aplica a la red vial (el ACO y el camino dibujado los esquivan). Se activan y se muestran en el
-     * mapa cuando entran en vigencia (procesarEventos).
-     */
-    private void cargarBloqueosOperacionHasta(java.time.YearMonth objetivo) {
-        java.time.YearMonth mes = (mesBloqueosCargado == null) ? objetivo : mesBloqueosCargado.plusMonths(1);
-        while (!mes.isAfter(objetivo)) {
-            final java.time.YearMonth mesActual = mes;
-            DirectorioDatos.archivoBloqueos(mesActual).ifPresentOrElse(ruta -> {
-                List<Bloqueo> delMes = cargadorArchivos.cargarBloqueos(ruta);
-                if (!(bloqueosProgramados instanceof ArrayList)) bloqueosProgramados = new ArrayList<>(bloqueosProgramados);
-                bloqueosProgramados.addAll(delMes);
-                delMes.forEach(redVial::aplicarBloqueo);
-                log.info("Operación diaria: {} bloqueos programados para {}", delMes.size(), mesActual);
-            }, () -> log.warn("Operación diaria: no hay archivo de bloqueos para {}", mesActual));
-            mesBloqueosCargado = mesActual;
-            mes = mes.plusMonths(1);
-        }
-    }
-
-    /**
      * Cuenta los pedidos que el sistema tenía activos (no entregados, no cancelados) en el instante actual.
      * Usado como métrica de carga soportada justo antes de un colapso (RF-73).
      */
     private int contarPedidosActivos() {
         return (int) pedidoRepository.findAll().stream()
-                .filter(p -> p.getEstado() != null && !p.getEstado().esFinal())
+                .filter(p -> p.getEstado() != null && p.getEstado().esVigente())
                 .count();
     }
 
@@ -606,12 +866,6 @@ public class MotorSimulacion {
             if (r.getEstado() == EstadoRuta.COMPLETADA || r.getUnidadTransporte() == null) continue;
             // Una unidad averiada se queda inmóvil donde ocurrió la falla (FAQ 3)
             if (r.getUnidadTransporte().getEstadoOperativo() == com.paqrap.logistics.flota.model.EstadoOperativo.AVERIADA) continue;
-
-            // Si el instante actual corresponde a la hora de alimentación obligatoria del turno (RF-44),
-            // el conductor se encuentra en refrigerio y no realiza entregas durante esta hora
-            if (Turno.esHoraAlimentacion(instante.toLocalTime())) {
-                continue;
-            }
 
             // Ruta de rescate: primero va al punto de la avería y trasvasa (30 min)
             if (r.avanzarTramoRescate(instante)) {
@@ -649,6 +903,8 @@ public class MotorSimulacion {
                         if (p.getPedido() != null) {
                             if (p.getPedido().getPlazoLimiteEntrega() != null && p.getPedido().getPlazoLimiteEntrega().isBefore(instante)) {
                                 pedidosTarde++;
+                                eventos.registrar(instante, "PLAZO", "Pedido " + p.getPedido().getCodigo()
+                                        + " entregado fuera de plazo por " + r.getUnidadTransporte().getCodigo() + ".");
                             } else {
                                 pedidosEnPlazo++;
                             }
@@ -669,6 +925,13 @@ public class MotorSimulacion {
                             startTime = prev.getHoraEstimadaLlegada().plusMinutes(prev.getTiempoServicioMin());
                             startX = (prev.getPedido() != null && prev.getPedido().getDestino() != null) ? prev.getPedido().getDestino().getPosX() : 27;
                             startY = (prev.getPedido() != null && prev.getPedido().getDestino() != null) ? prev.getPedido().getDestino().getPosY() : 14;
+                        }
+
+                        // Si giró en camino (replanificación), el tramo actual empieza en la esquina del giro
+                        if (r.desvioVigente() && startTime != null && r.getDesvioHora().isAfter(startTime)) {
+                            startTime = r.getDesvioHora();
+                            startX = r.getDesvioX();
+                            startY = r.getDesvioY();
                         }
 
                         if (startTime != null && p.getPedido() != null && p.getPedido().getDestino() != null) {
@@ -708,6 +971,166 @@ public class MotorSimulacion {
     }
 
     /**
+     * Refrigerio (RF-44): una unidad libre en el almacén cuyo conductor aún no comió en su turno come ahora
+     * (60 min, EN_REFRIGERIO); al terminar vuelve a DISPONIBLE, o a EN_RUTA si ya tiene su siguiente ruta.
+     */
+    private void atenderRefrigerios(LocalDateTime instante) {
+        List<UnidadTransporte> unidades = unidadRepository.findAll();
+        List<Ruta> todas = rutaRepository.findAll();
+        registroRescates.adjuntar(todas);
+        java.util.Map<String, Ruta> enCurso = Ruta.rutaEnCursoPorUnidad(todas);
+        List<com.paqrap.logistics.almacen.model.Almacen> almacenes = almacenRepository.findAll();
+        List<com.paqrap.logistics.flota.model.ControlRefrigerios.Cambio> cambios = refrigerios.avanzar(unidades,
+                codigo -> salidaDe(enCurso.get(codigo), instante), u -> estaEnAlmacen(u, almacenes), instante);
+        cambios.forEach(c -> unidadRepository.save(c.unidad()));
+        avisarRefrigerios(eventos, instante, cambios);
+    }
+
+    /** Historial de averías de la operación con la holgura de los pedidos que llevaba cada unidad. */
+    public List<java.util.Map<String, Object>> obtenerHistorialAverias() {
+        LocalDateTime ahora = reloj.getInstanteActual();
+        if (ahora == null) return List.of();
+        return transactionTemplate.execute(status -> {
+            java.util.Map<String, Pedido> porCodigo = new java.util.HashMap<>();
+            for (Pedido p : pedidoRepository.findAll()) {
+                if (p.getCodigo() != null) porCodigo.put(p.getCodigo(), p);
+            }
+            List<Ruta> todas = rutaRepository.findAll();
+            registroRescates.adjuntar(todas);
+            return historialAverias.construir(averiaRepository.findAll(), porCodigo::get, todas, ahora);
+        });
+    }
+
+    /** Hora de salida de la ruta pendiente de una unidad (o null si no tiene). */
+    /** true si la unidad está parada en la ubicación de algún almacén. */
+    static boolean estaEnAlmacen(UnidadTransporte u, java.util.Collection<? extends com.paqrap.logistics.almacen.model.Almacen> almacenes) {
+        if (u == null || u.getUbicacionActual() == null || almacenes == null) return false;
+        return almacenes.stream().anyMatch(a -> a.getUbicacion() != null
+                && a.getUbicacion().getPosX() == u.getUbicacionActual().getPosX()
+                && a.getUbicacion().getPosY() == u.getUbicacionActual().getPosY());
+    }
+
+    /** Conductores en refrigerio en {@code ahora}, del que termina antes al último. */
+    static List<java.util.Map<String, Object>> listarRefrigerios(com.paqrap.logistics.flota.model.ControlRefrigerios control,
+            java.util.Collection<UnidadTransporte> unidades,
+            java.util.Collection<? extends com.paqrap.logistics.almacen.model.Almacen> almacenes, LocalDateTime ahora) {
+        if (ahora == null) return List.of();
+        java.util.Map<String, LocalDateTime> fines = control.enCurso();
+        List<java.util.Map<String, Object>> lista = new java.util.ArrayList<>();
+        for (UnidadTransporte u : unidades) {
+            LocalDateTime fin = fines.get(u.getCodigo());
+            if (fin == null || u.getEstadoOperativo() != EstadoOperativo.EN_REFRIGERIO || !fin.isAfter(ahora)) continue;
+            String almacen = almacenes == null ? null : almacenes.stream()
+                    .filter(a -> a.getUbicacion() != null && u.getUbicacionActual() != null
+                            && a.getUbicacion().getPosX() == u.getUbicacionActual().getPosX()
+                            && a.getUbicacion().getPosY() == u.getUbicacionActual().getPosY())
+                    .map(com.paqrap.logistics.almacen.model.Almacen::getNombre).findFirst().orElse(null);
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("unidad", u.getCodigo());
+            m.put("tipo", u.getTipo() != null ? u.getTipo().getNombre() : null);
+            m.put("almacen", almacen);
+            m.put("inicio", fin.minusMinutes(com.paqrap.logistics.flota.model.VentanaRefrigerio.DURACION_MIN));
+            m.put("fin", fin);
+            m.put("restanteMin", Math.max(0, (int) Math.ceil(Duration.between(ahora, fin).getSeconds() / 60.0)));
+            lista.add(m);
+        }
+        lista.sort(java.util.Comparator.comparing(m -> (LocalDateTime) m.get("fin")));
+        return lista;
+    }
+
+    /** Conductores de la operación en refrigerio ahora. */
+    public List<java.util.Map<String, Object>> obtenerRefrigerios() {
+        LocalDateTime ahora = reloj.getInstanteActual();
+        if (ahora == null) return List.of();
+        return transactionTemplate.execute(status ->
+                listarRefrigerios(refrigerios, unidadRepository.findAll(), almacenRepository.findAll(), ahora));
+    }
+
+    static LocalDateTime salidaDe(Ruta r, LocalDateTime instante) {
+        if (r == null) return null;
+        LocalDateTime salida = r.inicioEntregas();
+        return salida != null ? salida : instante;
+    }
+
+    /** Un solo aviso por paso: con muchas unidades libres a la vez, se agrupan para no tapar los demás eventos. */
+    static void avisarRefrigerios(RegistroEventos eventos, LocalDateTime instante,
+                                  List<com.paqrap.logistics.flota.model.ControlRefrigerios.Cambio> cambios) {
+        List<com.paqrap.logistics.flota.model.ControlRefrigerios.Cambio> inicios = cambios.stream()
+                .filter(com.paqrap.logistics.flota.model.ControlRefrigerios.Cambio::inicio).toList();
+        if (inicios.isEmpty()) return;
+        String hasta = inicios.get(0).fin().toLocalTime().truncatedTo(ChronoUnit.MINUTES).toString();
+        if (inicios.size() == 1) {
+            eventos.registrar(instante, "REFRIGERIO", "Conductor de " + inicios.get(0).unidad().getCodigo()
+                    + " en refrigerio hasta las " + hasta + ": no se le asignan entregas.");
+        } else {
+            eventos.registrar(instante, "REFRIGERIO", inicios.size()
+                    + " conductores en refrigerio en el almacén hasta las " + hasta + ".");
+        }
+    }
+
+    /** Unidades en ruta que cambiaron de destino por un pedido más urgente: cobra el km extra y lo informa. */
+    private void avisarDesvios(LocalDateTime instante,
+                               List<com.paqrap.logistics.planificacion.model.DesvioRutas.Desvio> desvios) {
+        if (desvios == null) return;
+        for (var d : desvios) {
+            String tipo = d.ruta().getUnidadTransporte().getTipo().getNombre().toUpperCase();
+            if (tipo.contains("AUTO")) costoAuto += d.costoExtra();
+            else if (tipo.contains("MOTO")) costoMoto += d.costoExtra();
+            else costoBici += d.costoExtra();
+            String unidad = d.ruta().getUnidadTransporte().getCodigo();
+            boolean salio = d.ruta().getFechaHoraGeneracion() == null
+                    || d.ruta().getFechaHoraGeneracion().isBefore(instante);
+            eventos.registrar(instante, "DESVIO", "Unidad " + unidad
+                    + (salio ? " en ruta se desvía" : " (aún en el almacén) cambia su ruta") + " para atender el pedido "
+                    + d.pedido().getCodigo() + " (" + d.pedido().getTipoEntrega().getHorasPlazo() + " h)"
+                    + (d.cedido() != null ? "; el pedido " + d.cedido().getCodigo() + " pasa a otra unidad." : "."));
+        }
+    }
+
+    private void avisarPlanificacion(LocalDateTime instante, List<Ruta> nuevas) {
+        if (nuevas == null || nuevas.isEmpty()) return;
+        int pedidos = nuevas.stream().mapToInt(r -> r.getParadas().size()).sum();
+        eventos.registrar(instante, "PLANIFICACION", textoPlanificacion(nuevas.size(), pedidos));
+    }
+
+    /** Política 100 % en plazo: un pedido que vence sin entregarse se informa explícitamente (una vez). */
+    private void avisarPedidosFueraDePlazo(LocalDateTime instante) {
+        pedidoRepository.findAll().stream()
+                .filter(p -> p.getEstado() != null && p.getEstado().esVigente())
+                .filter(p -> p.getPlazoLimiteEntrega() != null && p.getPlazoLimiteEntrega().isBefore(instante))
+                .filter(p -> pedidosAvisadosFueraDePlazo.add(p.getCodigo()))
+                .forEach(p -> eventos.registrar(instante, "PLAZO",
+                        textoPlazoVencido(p.getCodigo())));
+    }
+
+    /** Incumplimiento (no colapso: solo el escenario de colapso se detiene por esto). */
+    static String textoPlazoVencido(String pedido) {
+        return "Pedido " + pedido + " incumplió su plazo de entrega (sigue pendiente).";
+    }
+
+    static String textoPlanificacion(int rutas, int pedidos) {
+        return "Planificación: " + rutas + (rutas == 1 ? " ruta nueva" : " rutas nuevas")
+                + " para " + pedidos + (pedidos == 1 ? " pedido." : " pedidos.");
+    }
+
+    static String textoAveria(String unidad, Averia a) {
+        String tipo = a.getTipo() != null ? " (" + a.getTipo().name().replace("TIPO_", "tipo ") + ")" : "";
+        return "Vehículo " + unidad + " sufrió una avería" + tipo + ".";
+    }
+
+    static String textoCambioAveria(String unidad, AtencionAverias.Cambio cambio) {
+        return cambio == AtencionAverias.Cambio.REINCORPORADA
+                ? "Vehículo " + unidad + " se reincorporó a la flota."
+                : "Vehículo " + unidad + " fue trasladado al almacén central.";
+    }
+
+    static String textoBloqueo(Bloqueo b) {
+        String hasta = b.getFechaHoraFin() != null
+                ? " hasta las " + b.getFechaHoraFin().toLocalTime().truncatedTo(ChronoUnit.MINUTES) : "";
+        return "Bloqueo vial activo" + hasta + ": las rutas lo esquivan.";
+    }
+
+    /**
      * Detecta si el sistema colapsó en el escenario de colapso logístico (RF-73).
      * Regla de negocio exacta (no admite umbral ni porcentaje): el sistema colapsa en el instante
      * en que UN SOLO pedido (activo o ya entregado con retraso) incumple su plazo límite de entrega.
@@ -718,7 +1141,7 @@ public class MotorSimulacion {
         }
         LocalDateTime ahora = reloj.getInstanteActual();
         return pedidoRepository.findAll().stream()
-                .filter(p -> p.getEstado() != null && !p.getEstado().esFinal())
+                .filter(p -> p.getEstado() != null && p.getEstado().esVigente())
                 .anyMatch(p -> p.getPlazoLimiteEntrega() != null && p.getPlazoLimiteEntrega().isBefore(ahora));
     }
 

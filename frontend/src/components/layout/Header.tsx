@@ -14,7 +14,7 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   onFinalizarSimulacion,
   totalAlertas = 0,
-  userName = "Jones Ferdinand",
+  userName = "Operador PaqRap",
   isSimulating = true,
   title = "Simulación 5D",
   subtitle,

@@ -45,6 +45,19 @@ public class RutaDTO {
     private LocalDateTime llegadaTrasvase;
     private LocalDateTime finTrasvase;
 
+    /** Replanificación: esquina y hora en que la unidad giró hacia otro destino (null si no se desvió) */
+    private com.paqrap.logistics.redvial.model.Ubicacion puntoDesvio;
+    private java.time.LocalDateTime horaDesvio;
+
+    /** Copia el giro vigente de la ruta (si lo tiene) y devuelve este mismo DTO. */
+    public RutaDTO conDesvio(com.paqrap.logistics.planificacion.model.Ruta r) {
+        if (r != null && r.desvioVigente()) {
+            this.puntoDesvio = r.puntoDesvio();
+            this.horaDesvio = r.getDesvioHora();
+        }
+        return this;
+    }
+
     /** Copia los datos del tramo de rescate (si la ruta lo tiene) y devuelve este mismo DTO. */
     public RutaDTO conRescate(com.paqrap.logistics.planificacion.model.TramoRescate t) {
         if (t != null) {

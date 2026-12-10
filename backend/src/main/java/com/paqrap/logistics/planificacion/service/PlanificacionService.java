@@ -116,7 +116,8 @@ public class PlanificacionService {
                 .almacenRetornoCodigo(retorno != null ? retorno.getCodigo() : null)
                 .horaLlegadaAlmacen(retorno != null ? r.horaLlegadaAlmacen(retorno) : null)
                 .build()
-                .conRescate(r.getRescate());
+                .conRescate(r.getRescate())
+                .conDesvio(r);
     }
 
     /**

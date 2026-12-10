@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Reglas de mantenimiento preventivo del caso (FAQ 19), con el plan oficial 09.10 del curso
- * y los planes bimestrales 2026-2028 generados a partir de él.
+ * y los planes bimestrales 2026-2030 generados a partir de él.
  */
 class PlanMantenimientoServiceTest {
 
@@ -32,9 +32,9 @@ class PlanMantenimientoServiceTest {
     void planOficialBloqueaCadaUnidadDe0000a2359SinImportarElTipo() {
         List<Mantenimiento> oficial = PlanMantenimientoService.parsearArchivo(DATOS.resolve("mant.preventivo.09.10.txt"));
 
-        // 37 unidades (10 autos, 15 motos, 12 bicicletas): cada una tiene un día en el bimestre
-        assertEquals(37, oficial.size());
-        assertEquals(37, oficial.stream().map(Mantenimiento::getCodigoVehiculo).distinct().count());
+        // Toda la flota (28 autos, 52 motos, 64 bicicletas): cada unidad tiene un día en el bimestre
+        assertEquals(144, oficial.size());
+        assertEquals(144, oficial.stream().map(Mantenimiento::getCodigoVehiculo).distinct().count());
 
         Map<String, Mantenimiento> porUnidad = oficial.stream()
                 .collect(Collectors.toMap(Mantenimiento::getCodigoVehiculo, m -> m));
@@ -56,19 +56,23 @@ class PlanMantenimientoServiceTest {
     }
 
     @Test
-    void elPlanSeRepiteCadaDosMesesHasta2028() {
-        // 6 bimestres x 3 años x 37 unidades
-        assertEquals(6 * 3 * 37, plan.getPlan().size());
+    void elPlanSeRepiteCadaDosMesesHasta2030() {
+        // 6 bimestres x 5 años x 144 unidades
+        assertEquals(6 * 5 * 144, plan.getPlan().size());
 
-        // TB01 tiene mantenimiento el 02/09/2026 -> el mismo día del primer mes de cada bimestre
-        assertTrue(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2026, 1, 2, 10, 0)));
-        assertTrue(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2027, 11, 2, 10, 0)));
-        assertTrue(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2028, 5, 2, 10, 0)));
-        assertFalse(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2028, 6, 2, 10, 0)));
+        // TB01 tiene mantenimiento el 01/09/2026 -> el mismo día del primer mes de cada bimestre
+        assertTrue(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2026, 1, 1, 10, 0)));
+        assertTrue(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2027, 11, 1, 10, 0)));
+        assertTrue(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2028, 5, 1, 10, 0)));
+        assertFalse(plan.estaEnMantenimiento("TB01", LocalDateTime.of(2028, 6, 1, 10, 0)));
 
-        // TA10 tiene mantenimiento el 28/10/2026 -> el día 28 del segundo mes, incluso febrero
-        assertTrue(plan.estaEnMantenimiento("TA10", LocalDateTime.of(2027, 2, 28, 10, 0)));
-        assertTrue(plan.estaEnMantenimiento("TA10", LocalDateTime.of(2028, 12, 28, 10, 0)));
+        // TM38 tiene mantenimiento el 08/10/2026 -> el día 8 del segundo mes de cada bimestre
+        assertTrue(plan.estaEnMantenimiento("TM38", LocalDateTime.of(2026, 12, 8, 10, 0)));
+
+        // TB61 es el 31/10: donde el mes no llega a 31 pasa a su último día
+        assertTrue(plan.estaEnMantenimiento("TB61", LocalDateTime.of(2027, 2, 28, 10, 0)));
+        assertTrue(plan.estaEnMantenimiento("TB61", LocalDateTime.of(2027, 4, 30, 10, 0)));
+        assertTrue(plan.estaEnMantenimiento("TB61", LocalDateTime.of(2030, 12, 31, 10, 0)));
     }
 
     @Test

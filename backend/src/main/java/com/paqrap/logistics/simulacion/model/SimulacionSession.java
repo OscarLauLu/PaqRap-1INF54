@@ -3,6 +3,7 @@ package com.paqrap.logistics.simulacion.model;
 import com.paqrap.logistics.almacen.model.Almacen;
 import com.paqrap.logistics.almacen.model.AlmacenIntermedio;
 import com.paqrap.logistics.almacen.repository.AlmacenRepository;
+import com.paqrap.logistics.almacen.dto.AlmacenDTO;
 import com.paqrap.logistics.flota.dto.UnidadTransporteDTO;
 import com.paqrap.logistics.almacen.model.AlmacenCentral;
 import com.paqrap.logistics.common.exception.BusinessException;
@@ -10,7 +11,7 @@ import com.paqrap.logistics.common.exception.ResourceNotFoundException;
 import com.paqrap.logistics.flota.model.Averia;
 import com.paqrap.logistics.flota.model.TipoAveria;
 import com.paqrap.logistics.flota.model.EstadoOperativo;
-import com.paqrap.logistics.flota.model.Turno;
+import com.paqrap.logistics.flota.model.ControlRefrigerios;
 import com.paqrap.logistics.flota.model.UnidadTransporte;
 import com.paqrap.logistics.flota.repository.UnidadTransporteRepository;
 import com.paqrap.logistics.flota.service.PlanMantenimientoService;
@@ -49,7 +50,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -90,6 +93,34 @@ public class SimulacionSession {
     private final List<Averia> averiasProgramadas = new CopyOnWriteArrayList<>();
     private final List<Averia> averiasActivas = new CopyOnWriteArrayList<>();
     private final List<Ruta> rutas = new CopyOnWriteArrayList<>();
+
+    /**
+     * Copia propia de los almacenes: el stock de los intermedios baja con cada ruta que sale de ellos
+     * en ESTA sesión y se recarga a diario. No se toca la base, que comparten todas las sesiones.
+     */
+    private final List<Almacen> almacenesSesion = new CopyOnWriteArrayList<>();
+    /** Día de la última recarga de los intermedios (una vez por día simulado). */
+    private LocalDate ultimaFechaRecarga;
+
+    /** Avisos breves que la pantalla muestra junto al reloj (averías, rescates, bloqueos...). */
+    private final RegistroEventos eventos = new RegistroEventos();
+    private final Set<String> pedidosAvisadosFueraDePlazo = ConcurrentHashMap.newKeySet();
+    /** Refrigerio de cada conductor (RF-44): solo en el almacén, sin entregas pendientes. */
+    private final ControlRefrigerios refrigerios = new ControlRefrigerios();
+    /** Todas las averías de la corrida (las activas también están en averiasActivas). */
+    private final List<Averia> averiasOcurridasLista = new CopyOnWriteArrayList<>();
+    private final HistorialAverias historialAverias = new HistorialAverias();
+    /** Carga reservada en intermedios por rutas que aún no salen: el stock visible baja al partir el vehículo */
+    private final ReservasSalida reservasSalida = new ReservasSalida();
+
+    /**
+     * El ACO corre en un hilo propio: mientras planifica (unos segundos), el reloj y los vehículos
+     * siguen avanzando. Antes corría dentro del ciclo del reloj y el mapa se quedaba quieto.
+     */
+    private ExecutorService hiloPlanificacion;
+    private Future<List<Ruta>> planEnCurso;
+    /** Instante simulado en que se lanzó la planificación en curso. */
+    private LocalDateTime instantePlanEnCurso;
 
     // Métricas acumuladas en tiempo real de esta sesión
     private int totalPedidosIngresados = 0;
@@ -252,6 +283,20 @@ public class SimulacionSession {
         rutas.clear();
 
         inicializarFlota(unidadRepo);
+        inicializarAlmacenes(almacenRepo);
+        ultimaFechaRecarga = null;
+        eventos.limpiar();
+        pedidosAvisadosFueraDePlazo.clear();
+        refrigerios.limpiar();
+        averiasOcurridasLista.clear();
+        historialAverias.limpiar();
+        reservasSalida.limpiar();
+        cancelarPlanEnCurso();
+        hiloPlanificacion = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "planificacion-" + sessionId);
+            t.setDaemon(true);
+            return t;
+        });
 
         double factorAceleracion;
         if (parametros != null && parametros.getFactorAceleracion() != null && parametros.getFactorAceleracion() > 0) {
@@ -271,6 +316,7 @@ public class SimulacionSession {
         }
         this.factorBase = factorAceleracion;
         reloj.inicializar(inicioSim, factorAceleracion);
+        eventos.registrar(inicioSim, "INICIO", "Simulación iniciada: " + escenario.getDescripcion() + ".");
 
         // Filtrar pedidos anteriores a la fecha elegida
         final LocalDateTime desde = inicioSim;
@@ -313,8 +359,9 @@ public class SimulacionSession {
         // 1. Procesar eventos (nuevos pedidos, bloqueos) y mantenimiento preventivo del día (FAQ 19)
         procesarEventos(instanteActual);
         aplicarMantenimiento(instanteActual);
-        List<Almacen> almacenes = almacenRepo.findAll();
+        List<Almacen> almacenes = almacenesSesion;
         atenderAverias(instanteActual, almacenes);
+        atenderRefrigerios(instanteActual);
 
         if (estado != EstadoEjecucion.EN_EJECUCION) return;
 
@@ -328,18 +375,25 @@ public class SimulacionSession {
                 ? instanteActual.truncatedTo(ChronoUnit.MINUTES).withMinute(instanteActual.getMinute() / 5 * 5)
                 : instanteActual.truncatedTo(ChronoUnit.HOURS);
 
-        if (ultimaHoraPlanificada == null || bloqueActual.isAfter(ultimaHoraPlanificada)) {
+        // Primero se aplica la planificación que haya terminado en su hilo; luego, si toca, se lanza otra
+        aplicarPlanTerminado(instanteActual);
+        if (planEnCurso == null && (ultimaHoraPlanificada == null || bloqueActual.isAfter(ultimaHoraPlanificada))) {
             ultimaHoraPlanificada = bloqueActual;
-            ejecutarPlanificacion(instanteActual, planificador, redVial, almacenRepo);
+            lanzarPlanificacion(instanteActual, planificador);
+            avisarPedidosFueraDePlazo(instanteActual);
         }
 
         // Carga que lleva cada vehículo tras las entregas y las rutas nuevas de este paso
         actualizarCargas();
 
-        // 4. Recarga diaria a las 23:59 (RF-20)
-        LocalTime hora = reloj.horaSimulada();
-        if (hora.getHour() == 23 && hora.getMinute() >= 50) {
-            ejecutarRecargaDiaria(almacenRepo);
+        // 4. Recarga diaria a las 23:59:59 (RF-20): una vez por día, en el primer paso del día siguiente
+        LocalDate hoy = instanteActual.toLocalDate();
+        if (ultimaFechaRecarga == null) {
+            ultimaFechaRecarga = hoy;
+        } else if (hoy.isAfter(ultimaFechaRecarga)) {
+            ultimaFechaRecarga = hoy;
+            ejecutarRecargaDiaria();
+            eventos.registrar(instanteActual, "RECARGA", "Almacenes intermedios recargados a 1,000 unidades (recarga diaria).");
         }
 
         // 5. Finalizar automáticamente SIMULACION_5D al alcanzar 5 días (120 h)
@@ -357,6 +411,8 @@ public class SimulacionSession {
         if (escenarioActual == TipoEscenario.COLAPSO_LOGISTICO && detectarColapso()) {
             this.instanteColapsoDetectado = instanteActual;
             this.volumenPedidosColapsoDetectado = contarPedidosActivos();
+            eventos.registrar(instanteActual, "COLAPSO", "Colapso logístico: el pedido "
+                    + (codigoPedidoColapso != null ? codigoPedidoColapso + " " : "") + "incumplió su plazo límite.");
             log.warn("Sesión {}: ¡COLAPSO LOGÍSTICO DETECTADO en {}! Pedidos activos: {}",
                     sessionId, instanteActual, volumenPedidosColapsoDetectado);
             detener(resultadoRepo);
@@ -413,6 +469,7 @@ public class SimulacionSession {
             if (enPlan && u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE) {
                 u.setEstadoOperativo(EstadoOperativo.EN_MANTENIMIENTO);
                 enMantenimientoPorPlan.add(u.getCodigo());
+                eventos.registrar(instante, "MANTENIMIENTO", "Vehículo " + u.getCodigo() + " entra a mantenimiento preventivo hoy.");
             } else if (!enPlan && enMantenimientoPorPlan.remove(u.getCodigo())
                     && u.getEstadoOperativo() == EstadoOperativo.EN_MANTENIMIENTO) {
                 u.setEstadoOperativo(EstadoOperativo.DISPONIBLE);
@@ -461,9 +518,12 @@ public class SimulacionSession {
                 .ubicacionFalla(ubicacion != null ? ubicacion : u.getUbicacionActual())
                 .origenManual(true)
                 .build();
+        historialAverias.registrar(a, Ruta.rutaEnCursoPorUnidad(rutas).get(codigoUnidad));
         AtencionAverias.iniciar(a, u);
         averiasActivas.add(a);
+        averiasOcurridasLista.add(a);
         averiasOcurridas++;
+        eventos.registrar(reloj.getInstanteActual(), "AVERIA", MotorSimulacion.textoAveria(codigoUnidad, a));
         log.info("Sesión {}: avería {} de {} en {} (reincorpora {})", sessionId, tipo, codigoUnidad,
                 a.getUbicacionFalla(), a.getHoraReincorporacion());
         return a;
@@ -494,14 +554,46 @@ public class SimulacionSession {
                     registrarCostosYRutas(List.of(rescate));
                     averiasConRescate.add(a.getCodigo());
                     enCurso = Ruta.rutaEnCursoPorUnidad(rutas);
+                    eventos.registrar(instante, "RESCATE", "Vehículo " + rescate.getUnidadTransporte().getCodigo()
+                            + " va a socorrer a " + u.getCodigo() + " (trasvase de "
+                            + rescate.getRescate().getCantidadProductos() + " paquetes).");
                     log.info("Sesión {}: {} va a rescatar {} paquetes de {} (trasvase {} a {})", sessionId,
                             rescate.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
                             u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());
                 }
             }
-            AtencionAverias.avanzar(a, u, enCurso.get(u.getCodigo()), instante, central, null);
+            AtencionAverias.Cambio cambio = AtencionAverias.avanzar(a, u, enCurso.get(u.getCodigo()), instante, central, null);
+            if (cambio != AtencionAverias.Cambio.NINGUNO) {
+                eventos.registrar(instante, cambio == AtencionAverias.Cambio.REINCORPORADA ? "REINCORPORACION" : "AVERIA",
+                        MotorSimulacion.textoCambioAveria(u.getCodigo(), cambio));
+            }
         }
         averiasActivas.removeIf(Averia::isResuelta);
+    }
+
+    /**
+     * Refrigerio (RF-44): una unidad libre en el almacén cuyo conductor aún no comió en su turno come ahora
+     * (60 min, EN_REFRIGERIO); al terminar vuelve a DISPONIBLE, o a EN_RUTA si ya tiene su siguiente ruta.
+     */
+    private void atenderRefrigerios(LocalDateTime instante) {
+        Map<String, Ruta> enCurso = Ruta.rutaEnCursoPorUnidad(rutas);
+        MotorSimulacion.avisarRefrigerios(eventos, instante,
+                refrigerios.avanzar(unidades, codigo -> MotorSimulacion.salidaDe(enCurso.get(codigo), instante),
+                        u -> MotorSimulacion.estaEnAlmacen(u, almacenesSesion), instante));
+    }
+
+    /** Conductores en refrigerio ahora: unidad, tipo, almacén, hora de fin y minutos que le quedan. */
+    public List<Map<String, Object>> obtenerRefrigerios() {
+        return MotorSimulacion.listarRefrigerios(refrigerios, unidades, almacenesSesion, reloj.getInstanteActual());
+    }
+
+    /** Historial de averías con la holgura de los pedidos que llevaba cada unidad. */
+    public List<Map<String, Object>> obtenerHistorialAverias() {
+        Map<String, Pedido> porCodigo = new HashMap<>();
+        for (Pedido p : pedidosActivos) {
+            if (p.getCodigo() != null) porCodigo.put(p.getCodigo(), p);
+        }
+        return historialAverias.construir(averiasOcurridasLista, porCodigo::get, rutas, reloj.getInstanteActual());
     }
 
     /** "TIPO_1", "TIPO_2" o "TIPO_3" si la unidad tiene una avería activa; null si no. */
@@ -553,6 +645,7 @@ public class SimulacionSession {
                     bloqueosActivos.add(b);
                 }
                 bloqueosOcurridos++;
+                eventos.registrar(instante, "BLOQUEO", MotorSimulacion.textoBloqueo(b));
             } else if (!b.estaVigente(instante) && b.isActivo()) {
                 b.desactivar();
                 bloqueosActivos.remove(b);
@@ -566,10 +659,6 @@ public class SimulacionSession {
             if (r.getEstado() == EstadoRuta.COMPLETADA || r.getUnidadTransporte() == null) continue;
             // Una unidad averiada se queda inmóvil donde ocurrió la falla (FAQ 3)
             if (r.getUnidadTransporte().getEstadoOperativo() == EstadoOperativo.AVERIADA) continue;
-
-            if (Turno.esHoraAlimentacion(instante.toLocalTime())) {
-                continue;
-            }
 
             // Ruta de rescate: primero va al punto de la avería y trasvasa (30 min)
             if (r.avanzarTramoRescate(instante)) continue;
@@ -597,6 +686,8 @@ public class SimulacionSession {
                                 if (codigoPedidoColapso == null) {
                                     codigoPedidoColapso = p.getPedido().getCodigo();
                                 }
+                                eventos.registrar(instante, "PLAZO", "Pedido " + p.getPedido().getCodigo()
+                                        + " entregado fuera de plazo por " + r.getUnidadTransporte().getCodigo() + ".");
                             } else {
                                 pedidosEnPlazo++;
                             }
@@ -652,56 +743,207 @@ public class SimulacionSession {
         }
     }
 
-    private void ejecutarPlanificacion(
-            LocalDateTime instante,
-            Planificador planificador,
-            RedVial redVial,
-            AlmacenRepository almacenRepo) {
-
+    /**
+     * Lanza el ACO en su hilo con una foto de los pedidos pendientes y las unidades libres. El ACO solo
+     * lee esos objetos; el resultado se aplica en el ciclo del reloj (aplicarPlanTerminado).
+     */
+    private void lanzarPlanificacion(LocalDateTime instante, Planificador planificador) {
         List<Pedido> pendientes = pedidosActivos.stream()
                 .filter(p -> p.getEstado() == EstadoPedido.REGISTRADO)
                 .collect(Collectors.toList());
         if (pendientes.isEmpty()) return;
-
-        List<Pedido> ordenados = planificador.ordenarPorHolgura(pendientes, instante);
-
+        // Las que están comiendo también se planifican: salen recién al terminar su refrigerio
         List<UnidadTransporte> disponibles = unidades.stream()
-                .filter(u -> !u.isDadaDeBaja() && u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE)
+                .filter(u -> !u.isDadaDeBaja() && (u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE
+                        || u.getEstadoOperativo() == EstadoOperativo.EN_REFRIGERIO))
                 .collect(Collectors.toList());
         if (disponibles.isEmpty()) return;
 
-        List<Ruta> nuevasRutas = planificador.construirSolucionRespetandoMantenimiento(ordenados, disponibles, instante);
+        List<Pedido> ordenados = planificador.ordenarPorHolgura(pendientes, instante);
+        if (hiloPlanificacion == null || hiloPlanificacion.isShutdown()) {
+            // Sin hilo (p. ej. pruebas que llaman al paso a mano): se planifica en el acto
+            instantePlanEnCurso = instante;
+            planEnCurso = java.util.concurrent.CompletableFuture.completedFuture(
+                    planificador.construirSolucionRespetandoMantenimiento(ordenados, disponibles, instante, refrigerios));
+            aplicarPlanTerminado(instante);
+            return;
+        }
+        instantePlanEnCurso = instante;
+        planEnCurso = hiloPlanificacion.submit(
+                () -> planificador.construirSolucionRespetandoMantenimiento(ordenados, disponibles, instante, refrigerios));
+    }
+
+    /**
+     * Si el ACO terminó, confirma sus rutas. Como el reloj siguió avanzando mientras planificaba, cada
+     * ruta se corre al instante actual (un vehículo no sale en el pasado). Se descartan las rutas cuyo
+     * vehículo ya no está libre o cuyos pedidos ya se asignaron; esos pedidos esperan al siguiente ciclo.
+     */
+    private void aplicarPlanTerminado(LocalDateTime instante) {
+        if (planEnCurso == null || !planEnCurso.isDone()) return;
+        List<Ruta> nuevasRutas;
+        try {
+            nuevasRutas = planEnCurso.get();
+        } catch (Exception e) {
+            log.error("Sesión {}: la planificación falló: {}", sessionId, e.getMessage());
+            nuevasRutas = List.of();
+        } finally {
+            planEnCurso = null;
+        }
+        if (nuevasRutas == null || nuevasRutas.isEmpty()) return;
+
+        Duration corrimiento = (instantePlanEnCurso != null && instantePlanEnCurso.isBefore(instante))
+                ? Duration.between(instantePlanEnCurso, instante) : Duration.ZERO;
+        Set<String> unidadesDelLote = new java.util.HashSet<>();
+        List<Ruta> confirmadas = new ArrayList<>();
 
         for (Ruta ruta : nuevasRutas) {
+            UnidadTransporte u = ruta.getUnidadTransporte();
+            // El planificador puede encadenarle varias rutas a un mismo vehículo en un solo ciclo
+            boolean unidadLibre = u != null && (u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE
+                    || u.getEstadoOperativo() == EstadoOperativo.EN_REFRIGERIO
+                    || unidadesDelLote.contains(u.getCodigo()));
+            boolean pedidosLibres = ruta.getParadas().stream()
+                    .allMatch(p -> p.getPedido() == null || p.getPedido().getEstado() == EstadoPedido.REGISTRADO);
+            if (!unidadLibre || !pedidosLibres) continue;
+
+            correrRuta(ruta, corrimiento);
+            // Mientras el ACO pensaba, su conductor pudo empezar a comer: la ruta sale al terminar (RF-44)
+            LocalDateTime finRefrigerio = refrigerios.finRefrigerio(u.getCodigo());
+            if (finRefrigerio != null && ruta.getFechaHoraGeneracion() != null
+                    && ruta.getFechaHoraGeneracion().isBefore(finRefrigerio)) {
+                correrRuta(ruta, Duration.between(ruta.getFechaHoraGeneracion(), finRefrigerio));
+            }
+            if (ruta.capacidadExcedida() || !ruta.cumplePlazos()) continue;
+
             if (ruta.getId() == null) {
                 ruta.setId(RUTA_ID_SEQ.getAndIncrement());
             }
-            Almacen origen = planificador.seleccionarAlmacenOrigen(ruta.getParadas().isEmpty() ? null : ruta.getParadas().get(0).getPedido());
-            ruta.setAlmacenOrigen(Planificador.almacenDeSalida(ruta, origen, almacenRepo.findAll()));
+            ruta.setAlmacenOrigen(tomarStock(ruta));
 
-            if (!ruta.capacidadExcedida() && ruta.cumplePlazos()) {
-                int parOrden = 1;
-                for (ParadaRuta p : ruta.getParadas()) {
-                    if (p.getId() == null) {
-                        p.setId(RUTA_ID_SEQ.getAndIncrement());
-                    }
-                    p.setOrden(parOrden++);
-                    p.setRuta(ruta);
-                    if (p.getPedido() != null) {
-                        p.getPedido().setEstado(EstadoPedido.PLANIFICADO);
-                        p.getPedido().setRutaAsignadaId(ruta.getId());
-                        if (ruta.getUnidadTransporte() != null) {
-                            p.getPedido().setUnidadAsignadaId(ruta.getUnidadTransporte().getCodigo());
-                        }
-                    }
+            int parOrden = 1;
+            for (ParadaRuta p : ruta.getParadas()) {
+                if (p.getId() == null) {
+                    p.setId(RUTA_ID_SEQ.getAndIncrement());
                 }
-                if (ruta.getUnidadTransporte() != null) {
-                    ruta.getUnidadTransporte().cambiarEstado(EstadoOperativo.EN_RUTA);
+                p.setOrden(parOrden++);
+                p.setRuta(ruta);
+                if (p.getPedido() != null) {
+                    p.getPedido().setEstado(EstadoPedido.PLANIFICADO);
+                    p.getPedido().setRutaAsignadaId(ruta.getId());
+                    p.getPedido().setUnidadAsignadaId(u.getCodigo());
                 }
-                rutas.add(ruta);
-                registrarCostosYRutas(List.of(ruta));
+            }
+            // Si está comiendo, pasa a EN_RUTA al terminar su refrigerio (ControlRefrigerios)
+            if (u.getEstadoOperativo() != EstadoOperativo.EN_REFRIGERIO) u.cambiarEstado(EstadoOperativo.EN_RUTA);
+            unidadesDelLote.add(u.getCodigo());
+            rutas.add(ruta);
+            registrarCostosYRutas(List.of(ruta));
+            confirmadas.add(ruta);
+        }
+        if (!confirmadas.isEmpty()) {
+            int pedidos = confirmadas.stream().mapToInt(r -> r.getParadas().size()).sum();
+            eventos.registrar(instante, "PLANIFICACION", MotorSimulacion.textoPlanificacion(confirmadas.size(), pedidos));
+        }
+    }
+
+    /** Adelanta los horarios de la ruta (salida y llegadas) en {@code corrimiento}. */
+    private static void correrRuta(Ruta ruta, Duration corrimiento) {
+        if (corrimiento.isZero()) return;
+        if (ruta.getFechaHoraGeneracion() != null) {
+            ruta.setFechaHoraGeneracion(ruta.getFechaHoraGeneracion().plus(corrimiento));
+        }
+        for (ParadaRuta p : ruta.getParadas()) {
+            if (p.getHoraEstimadaLlegada() != null) {
+                p.setHoraEstimadaLlegada(p.getHoraEstimadaLlegada().plus(corrimiento));
             }
         }
+    }
+
+    /**
+     * Almacén del que sale la ruta (RF-02): el más cercano al primer pedido que tenga stock para toda la
+     * ruta (o donde ya está el vehículo, si tiene stock; FAQ 10). Si es intermedio, descuenta su stock (RF-21).
+     */
+    private Almacen tomarStock(Ruta ruta) {
+        int total = ruta.getParadas().stream()
+                .mapToInt(p -> p.getPedido() != null ? p.getPedido().getCantidadUnidades() : 0)
+                .sum();
+        Pedido primero = ruta.getParadas().isEmpty() ? null : ruta.getParadas().get(0).getPedido();
+        Almacen central = almacenesSesion.stream().filter(a -> a instanceof AlmacenCentral).findFirst()
+                .orElse(almacenesSesion.isEmpty() ? null : almacenesSesion.get(0));
+        Almacen sugerido = central;
+        if (primero != null && primero.getDestino() != null) {
+            Ubicacion dest = primero.getDestino();
+            sugerido = almacenesSesion.stream()
+                    .filter(a -> a.getUbicacion() != null && a.tieneStockSuficiente(total))
+                    .min(java.util.Comparator.comparingDouble(a -> a.getUbicacion().distanciaOrtogonalA(dest)))
+                    .orElse(central);
+        }
+        Almacen origen = Planificador.almacenDeSalida(ruta, sugerido, almacenesSesion);
+        if (origen instanceof AlmacenIntermedio && origen.tieneStockSuficiente(total)) {
+            origen.setStockActual(origen.getStockActual() - total);
+            reservasSalida.reservar(ruta, origen, total);
+        }
+        return origen;
+    }
+
+    /** Copia los almacenes de la base: intermedios llenos al iniciar, central con stock infinito. */
+    private void inicializarAlmacenes(AlmacenRepository almacenRepo) {
+        almacenesSesion.clear();
+        if (almacenRepo == null) return;
+        for (Almacen a : almacenRepo.findAll()) {
+            Ubicacion ub = a.getUbicacion() != null ? new Ubicacion(a.getUbicacion().getPosX(), a.getUbicacion().getPosY()) : null;
+            if (a instanceof AlmacenIntermedio) {
+                AlmacenIntermedio i = (AlmacenIntermedio) a;
+                AlmacenIntermedio copia = new AlmacenIntermedio(a.getCodigo(), a.getNombre(), ub, i.getCapacidadMaxima());
+                copia.setCapacidadMaxima(i.getCapacidadMaxima());
+                copia.setUmbralAlertaOcupacion(i.getUmbralAlertaOcupacion());
+                almacenesSesion.add(copia);
+            } else {
+                almacenesSesion.add(new AlmacenCentral(a.getCodigo(), a.getNombre(), ub));
+            }
+        }
+    }
+
+    private void cancelarPlanEnCurso() {
+        if (planEnCurso != null) {
+            planEnCurso.cancel(true);
+            planEnCurso = null;
+        }
+        if (hiloPlanificacion != null && !hiloPlanificacion.isShutdown()) {
+            hiloPlanificacion.shutdownNow();
+        }
+    }
+
+    /** Política 100 % en plazo: un pedido que vence sin entregarse se informa explícitamente (una vez). */
+    private void avisarPedidosFueraDePlazo(LocalDateTime instante) {
+        for (Pedido p : pedidosActivos) {
+            if (p.getEstado() != null && !p.getEstado().esFinal()
+                    && p.getPlazoLimiteEntrega() != null && p.getPlazoLimiteEntrega().isBefore(instante)
+                    && pedidosAvisadosFueraDePlazo.add(p.getCodigo())) {
+                eventos.registrar(instante, "PLAZO", MotorSimulacion.textoPlazoVencido(p.getCodigo()));
+            }
+        }
+    }
+
+    /** Stock de esta sesión para la pantalla (mismo formato que GET /api/almacenes). */
+    public List<AlmacenDTO> obtenerAlmacenesDTO() {
+        Map<String, Integer> pendientes = reservasSalida.pendientes(reloj.getInstanteActual());
+        return almacenesSesion.stream().map(a -> {
+            boolean central = a instanceof AlmacenCentral;
+            AlmacenIntermedio inter = central ? null : (AlmacenIntermedio) a;
+            Integer stock = ReservasSalida.stockFisico(a, pendientes);
+            return AlmacenDTO.builder()
+                    .codigo(a.getCodigo())
+                    .nombre(a.getNombre())
+                    .tipo(central ? "CENTRAL" : "INTERMEDIO")
+                    .ubicacion(a.getUbicacion())
+                    .stockActual(stock)
+                    .capacidadMaxima(inter != null ? inter.getCapacidadMaxima() : null)
+                    .porcentajeOcupacion(inter != null && inter.getCapacidadMaxima() > 0 && stock != null
+                            ? Math.round(stock * 1000.0 / inter.getCapacidadMaxima()) / 10.0 : 0.0)
+                    .superaAlertaOcupacion(inter != null && inter.superaUmbralAlerta())
+                    .build();
+        }).collect(Collectors.toList());
     }
 
     private void registrarCostosYRutas(List<Ruta> nuevasRutas) {
@@ -722,15 +964,11 @@ public class SimulacionSession {
         }
     }
 
-    private void ejecutarRecargaDiaria(AlmacenRepository almacenRepo) {
-        try {
-            almacenRepo.findAll().forEach(a -> {
-                if (a instanceof AlmacenIntermedio) {
-                    ((AlmacenIntermedio) a).recargarDiario(reloj.getInstanteActual());
-                }
-            });
-        } catch (Exception e) {
-            log.debug("Sesión {}: Recarga diaria evaluada.", sessionId);
+    private void ejecutarRecargaDiaria() {
+        for (Almacen a : almacenesSesion) {
+            if (a instanceof AlmacenIntermedio) {
+                a.setStockActual(((AlmacenIntermedio) a).getCapacidadMaxima());
+            }
         }
     }
 
@@ -780,6 +1018,7 @@ public class SimulacionSession {
         if (executorService != null && !executorService.isShutdown()) {
             executorService.shutdownNow();
         }
+        cancelarPlanEnCurso();
         if (previo == EstadoEjecucion.EN_EJECUCION || previo == EstadoEjecucion.PAUSADA) {
             try {
                 construirResultado(resultadoRepo);
@@ -894,8 +1133,22 @@ public class SimulacionSession {
     }
 
     public List<Map<String, Object>> obtenerPedidosMap() {
+        return obtenerPedidosMap(new com.paqrap.logistics.pedidos.model.ConfiguracionSemaforo());
+    }
+
+    /**
+     * Pedidos de la sesión con su criticidad evaluada en la hora simulada (no en la del sistema): así el
+     * semáforo y la lista de pedidos en riesgo avanzan con la simulación.
+     */
+    public List<Map<String, Object>> obtenerPedidosMap(com.paqrap.logistics.pedidos.model.ConfiguracionSemaforo semaforo) {
+        LocalDateTime ahora = reloj.getInstanteActual();
         return pedidosActivos.stream().map(p -> {
+            if (p.getEstado() != EstadoPedido.ENTREGADO && ahora != null) {
+                p.evaluarCriticidad(semaforo, ahora);
+            }
             Map<String, Object> map = new HashMap<>();
+            map.put("holguraMin", p.getEstado() != EstadoPedido.ENTREGADO && ahora != null && p.getPlazoLimiteEntrega() != null
+                    ? p.calcularHolgura(ahora).toMinutes() : null);
             map.put("id", p.getId());
             map.put("codigo", p.getCodigo());
             map.put("cliente", p.getCliente() != null ? p.getCliente().getNombre() : "Desconocido");
@@ -938,7 +1191,8 @@ public class SimulacionSession {
 
     public List<RutaDTO> obtenerRutasDTO(EstadoRuta estadoFiltro, RedVialService redVialService) {
         LocalDateTime instante = reloj.getInstanteActual();
-        List<Almacen> almacenes = (almacenRepo != null) ? almacenRepo.findAll() : List.of();
+        List<Almacen> almacenes = !almacenesSesion.isEmpty() ? almacenesSesion
+                : (almacenRepo != null) ? almacenRepo.findAll() : List.of();
         return rutas.stream()
                 .filter(r -> estadoFiltro == null || r.getEstado() == estadoFiltro)
                 .map(r -> {

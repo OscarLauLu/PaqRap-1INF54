@@ -1,0 +1,8 @@
+# Credenciales locales (NUNCA subir). Plantilla versionada: .env.example
+.env
+
+# Archivos subidos desde el frontend (perfil prod / docker)
+uploads/
+
+# Contraseña local para probar contra el MySQL de la VM por túnel (ver database/mysql/README.md)
+mysql-local.properties

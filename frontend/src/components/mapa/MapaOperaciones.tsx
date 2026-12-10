@@ -1,7 +1,9 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Almacen, BloqueoVial, Pedido, Ubicacion, UnidadTransporte } from '../../types';
-import { Info, Maximize2, Minus, Plus, X } from 'lucide-react';
+import { Expand, Gauge, Info, Maximize2, Minus, PackagePlus, Plus, Shrink, X } from 'lucide-react';
+import { usePersistente } from '../../hooks/usePersistente';
 import { LeyendaMapa } from './LeyendaMapa';
+import { AnclaBorde, esAnclaje, haciaDentro, type Anclaje } from './AnclaBorde';
 import { Bodega, PinPedido, VehiculoRealista } from './IconosMapa';
 import { pasaFiltroAlmacen, pasaFiltroUnidad, nivelSemaforoAlmacen, nivelSemaforoUT, type FiltrosPanel } from '../../hooks/filtros';
 import { parsearFechaLocal } from '../../utils/fechaLocal';
@@ -43,11 +45,12 @@ interface MapaOperacionesProps {
   bloqueos?: BloqueoVial[];
   rutas?: RutaMapa[];
   selectedUnidadCodigo: string | null;
-  onSelectUnidad: (codigo: string) => void;
+  /** null = quitar la selección (clic en el mapa vacío, en el mismo ícono otra vez o Esc) */
+  onSelectUnidad: (codigo: string | null) => void;
   selectedAlmacenCodigo?: string | null;
-  onSelectAlmacen?: (codigo: string) => void;
+  onSelectAlmacen?: (codigo: string | null) => void;
   selectedPedidoCodigo?: string | null;
-  onSelectPedido?: (codigo: string) => void;
+  onSelectPedido?: (codigo: string | null) => void;
   /** Nombre del escenario para el título de la leyenda (opcional) */
   escenario?: string;
   /** Si la simulación está en pausa, los vehículos se congelan donde están */
@@ -65,6 +68,13 @@ interface MapaOperacionesProps {
     flota: { pct: number; color: string; detalle?: string };
     almacenes: { pct: number; color: string; detalle?: string };
   };
+  /** En operación diaria: botón de acceso directo para abrir el formulario de agregar pedido */
+  onAbrirAgregarPedido?: () => void;
+  agregarPedidoAbierto?: boolean;
+  /** Modo de selección de coordenada haciendo clic en el mapa para un nuevo pedido */
+  eligiendoUbicacion?: boolean;
+  onElegirUbicacion?: (ubic: Ubicacion) => void;
+  onCancelarElegirUbicacion?: () => void;
 }
 
 /** Extrae los pares "x,y" de un texto como "(30,15) → (35,15)" o "30,15,35,15". */
@@ -76,9 +86,8 @@ const parsePuntos = (texto: string): Array<[number, number]> =>
 
 // Área total: la ciudad mide 70 × 50 km, con 1 km de margen alrededor
 const BASE = { x: -1, y: -1, w: 72, h: 52 };
-// Tamaño de los cuadros: 2 = cada cuadro de 1 km se ve el doble de grande que con la ciudad
-// completa en pantalla. Súbelo o bájalo (p. ej. 1.5 o 2.5) para ajustar el tamaño.
-const ESCALA = 1.2; // zoom con el que arranca el mapa
+// C10: arrancar con zoom = 1 muestra toda la ciudad (70 × 50 km) y todos sus elementos de una sola vez
+const ESCALA = 1; // zoom con el que arranca el mapa
 // Zoom: el usuario puede acercar o alejar de forma continua (rueda del mouse o botones + / −)
 const ZOOM_MIN = 1;
 const ZOOM_MAX = 8;
@@ -213,6 +222,7 @@ const ESTADO_UNIDAD: Record<string, { texto: string; clase: string }> = {
   EN_RUTA: { texto: 'En ruta', clase: 'bg-blue-50 text-blue-700 border-blue-200' },
   AVERIADA: { texto: 'Averiado', clase: 'bg-red-50 text-red-700 border-red-200' },
   EN_MANTENIMIENTO: { texto: 'Mantenimiento', clase: 'bg-amber-50 text-amber-700 border-amber-200' },
+  EN_REFRIGERIO: { texto: 'En refrigerio', clase: 'bg-sky-50 text-sky-700 border-sky-200' },
 };
 const CRITICIDAD: Record<string, { texto: string; clase: string }> = {
   VERDE: { texto: 'A tiempo', clase: 'bg-green-50 text-green-700 border-green-200' },
@@ -268,13 +278,37 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
   filtros,
   averias = [],
   ocupacionGlobal,
+  mostrarPorAtender = false,
+  onAbrirAgregarPedido,
+  agregarPedidoAbierto = false,
+  eligiendoUbicacion = false,
+  onElegirUbicacion,
+  onCancelarElegirUbicacion,
 }) => {
   const [showLeyenda, setShowLeyenda] = useState(false);
+  // Ocupación global: oculta por defecto para no tapar los pedidos de la esquina; el operador la abre con su botón
+  const [showOcupacion, setShowOcupacion] = usePersistente<boolean>('paqrap.mapa.ocupacion', false, (v) => typeof v === 'boolean');
+  // Sitio de cada control flotante: se arrastran por los bordes del mapa y se recuerda dónde quedaron
+  const [anclaOcupacion, setAnclaOcupacion] = usePersistente<Anclaje>('paqrap.mapa.ancla.ocupacion', { borde: 'arriba', pos: 0 }, esAnclaje);
+  const [anclaPedido, setAnclaPedido] = usePersistente<Anclaje>('paqrap.mapa.ancla.pedido', { borde: 'arriba', pos: 0.1 }, esAnclaje);
+  const [anclaZoom, setAnclaZoom] = usePersistente<Anclaje>('paqrap.mapa.ancla.zoom', { borde: 'derecha', pos: 0.05 }, esAnclaje);
+  const [anclaLeyenda, setAnclaLeyenda] = usePersistente<Anclaje>('paqrap.mapa.ancla.leyenda', { borde: 'abajo', pos: 1 }, esAnclaje);
+  // Pantalla completa del mapa (API Fullscreen del navegador sobre el contenedor: conserva popups y leyenda)
+  const [pantallaCompleta, setPantallaCompleta] = useState(false);
 
   // --- Popup de detalle: clic en un ícono lo abre; clic en el mismo, en la ✕, en el mapa vacío o Esc lo cierra ---
   const [seleccion, setSeleccion] = useState<Seleccion | null>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const contenedorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const alCambiar = () => setPantallaCompleta(document.fullscreenElement === contenedorRef.current);
+    document.addEventListener('fullscreenchange', alCambiar);
+    return () => document.removeEventListener('fullscreenchange', alCambiar);
+  }, []);
+  const alternarPantallaCompleta = () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void contenedorRef.current?.requestFullscreen?.();
+  };
   const huboArrastre = useRef(false); // un arrastre del mapa no debe abrir ni cerrar el popup
   const alternarSeleccion = (s: Seleccion) =>
     setSeleccion((prev) => (prev && claveSel(prev) === claveSel(s) ? null : s));
@@ -283,6 +317,18 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
     if (huboArrastre.current) return;
     alternarSeleccion(s);
   };
+
+  // Clic en el mapa vacío (o Esc): vuelve a la vista normal, con todas las rutas igual de visibles.
+  // Quita también el resaltado del pedido, almacén o vehículo elegido, no solo el popup.
+  const limpiarSeleccion = () => {
+    setSeleccion(null);
+    onSelectUnidad(null);
+    onSelectAlmacen?.(null);
+    onSelectPedido?.(null);
+  };
+  const hayResaltado = !!seleccion || !!selectedUnidadCodigo || !!selectedAlmacenCodigo || !!selectedPedidoCodigo;
+  const limpiarRef = useRef(limpiarSeleccion);
+  limpiarRef.current = limpiarSeleccion;
 
   // Última posición y ángulo de cada vehículo: con eso se calcula hacia dónde se movió
   // y se mantiene su orientación cuando se detiene (como un auto estacionado).
@@ -328,13 +374,13 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
   const [arrastrando, setArrastrando] = useState(false);
   const animZoom = useRef<number | null>(null);
 
-  // Unidades del mapa (km) por píxel de pantalla. Con preserveAspectRatio "slice" el mapa llena
-  // todo el recuadro (sin franjas vacías), así que manda el lado con más píxeles por km.
+  // Unidades del mapa (km) por píxel de pantalla. Con preserveAspectRatio "meet" se garantiza ver
+  // la ciudad completa (70 × 50 km) sin recortes al iniciar (C10).
   const kmPorPixel = (zoom = vistaRef.current.zoom) => {
     const el = svgRef.current;
     if (!el) return 0;
     const r = el.getBoundingClientRect();
-    return Math.min(anchoVista(zoom) / r.width, altoVista(zoom) / r.height);
+    return Math.max(anchoVista(zoom) / r.width, altoVista(zoom) / r.height);
   };
 
   /** Mantiene la vista dentro de la ciudad usando lo que realmente se ve en pantalla
@@ -443,13 +489,46 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
 
   // En el mapa se dibujan los pedidos ya asignados a un vehículo: planificados, en ruta, o que
   // figuran como parada pendiente de alguna ruta. Así toda línea de ruta termina en un punto.
-  // (El panel derecho sigue contando todos los pedidos.)
+  // Si el usuario selecciona explícitamente un pedido desde el panel (aunque esté REGISTRADO o ENTREGADO),
+  // también se muestra para que pueda ubicarlo en el mapa.
   const listaRutas = Array.isArray(rutas) ? rutas : [];
   const listaPedidos = Array.isArray(pedidos) ? pedidos : [];
   const codigosEnRuta = new Set(listaRutas.flatMap((r) => r.codigosPedidos ?? []));
-  const pedidosVisibles = listaPedidos.filter(
-    (p) => p && p.destino && (p.estado === 'PLANIFICADO' || p.estado === 'EN_RUTA' || codigosEnRuta.has(p.codigo)),
+  const pedidoSelCodigo = seleccion?.tipo === 'pedido' ? seleccion.codigo : (selectedPedidoCodigo ?? null);
+  const unidadesConPedidoSel = new Set(
+    pedidoSelCodigo
+      ? listaRutas
+          .filter(
+            (r) =>
+              (r.codigosPedidos ?? []).includes(pedidoSelCodigo) &&
+              (!selectedUnidadCodigo || r.unidadCodigo === selectedUnidadCodigo),
+          )
+          .map((r) => r.unidadCodigo)
+      : [],
   );
+  // En la operación diaria también se ven los pedidos "por atender" (REGISTRADO): recién ingresados por
+  // Registro, aún sin vehículo. Si no, un pedido nuevo no aparecía hasta la siguiente planificación.
+  // Operación diaria: un pedido solo se ve entre su registro y su plazo límite; entregado o vencido, sale del
+  // mapa (en las simulaciones un pedido vencido sigue visible: es el incumplimiento que se evalúa)
+  const pedidosVisibles = listaPedidos.filter(
+    (p) =>
+      p &&
+      p.destino &&
+      (p.codigo === pedidoSelCodigo ||
+        (p.estado !== 'ENTREGADO' &&
+          !(mostrarPorAtender && typeof p.holguraMin === 'number' && p.holguraMin < 0) &&
+          (p.estado === 'PLANIFICADO' ||
+            p.estado === 'EN_RUTA' ||
+            codigosEnRuta.has(p.codigo) ||
+            (mostrarPorAtender && p.estado === 'REGISTRADO')))),
+  );
+  // El pedido seleccionado se dibuja al final para quedar siempre al frente de otros pines
+  const pedidosOrdenados = pedidoSelCodigo
+    ? [
+        ...pedidosVisibles.filter((p) => p.codigo !== pedidoSelCodigo),
+        ...pedidosVisibles.filter((p) => p.codigo === pedidoSelCodigo),
+      ]
+    : pedidosVisibles;
 
   // La matriz tiene 70 de ancho por 50 de alto: 1 unidad SVG = 1 km.
   // El origen del backend está abajo a la izquierda y el de SVG arriba a la izquierda:
@@ -711,13 +790,99 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
     return registrada ? numeroTipoAveria(registrada.tipo ?? registrada.tipoAveria) : null;
   };
 
-  // Esc cierra el popup
+  /** Desplaza suavemente el mapa si el punto elegido queda fuera (o muy cerca del borde) de la vista actual */
+  const enfocarPunto = (mapX: number, mapY: number) => {
+    const el = svgRef.current;
+    if (!el) return;
+    const v = vistaRef.current;
+    const sx = toSvgX(mapX);
+    const sy = toSvgY(mapY);
+    const r = el.getBoundingClientRect();
+    const k = kmPorPixel(v.zoom);
+    const visW = r && k ? r.width * k : anchoVista(v.zoom);
+    const visH = r && k ? r.height * k : altoVista(v.zoom);
+    if (Math.abs(sx - v.x) <= visW * 0.38 && Math.abs(sy - v.y) <= visH * 0.38) return;
+    const destino = ajustarCentro(sx, sy, v.zoom);
+    if (animZoom.current !== null) cancelAnimationFrame(animZoom.current);
+    const inicio = performance.now();
+    const x0 = v.x;
+    const y0 = v.y;
+    const z = v.zoom;
+    const paso = (t: number) => {
+      const f = Math.min(1, (t - inicio) / 260);
+      const ease = 1 - Math.pow(1 - f, 3);
+      setVista({ zoom: z, x: x0 + (destino.x - x0) * ease, y: y0 + (destino.y - y0) * ease });
+      animZoom.current = f < 1 ? requestAnimationFrame(paso) : null;
+    };
+    animZoom.current = requestAnimationFrame(paso);
+  };
+
+  // Sincroniza el popup y la vista cuando se selecciona un pedido, vehículo o almacén desde el panel lateral
+  const prevPropsSelRef = useRef<{ pedido: string | null; unidad: string | null; almacen: string | null }>({
+    pedido: selectedPedidoCodigo ?? null,
+    unidad: selectedUnidadCodigo ?? null,
+    almacen: selectedAlmacenCodigo ?? null,
+  });
   useEffect(() => {
-    if (!seleccion) return;
-    const alTeclear = (e: KeyboardEvent) => { if (e.key === 'Escape') setSeleccion(null); };
+    const ped = selectedPedidoCodigo ?? null;
+    const uni = selectedUnidadCodigo ?? null;
+    const alm = selectedAlmacenCodigo ?? null;
+    const prev = prevPropsSelRef.current;
+    prevPropsSelRef.current = { pedido: ped, unidad: uni, almacen: alm };
+
+    if (ped !== prev.pedido) {
+      if (ped) {
+        setSeleccion({ tipo: 'pedido', codigo: ped });
+        const p = listaPedidos.find((x) => x.codigo === ped);
+        if (p?.destino) enfocarPunto(p.destino.posX, p.destino.posY);
+        return;
+      }
+      if (!uni && !alm) {
+        setSeleccion((curr) => (curr?.tipo === 'pedido' ? null : curr));
+      }
+    }
+    if (uni !== prev.unidad) {
+      if (uni && !ped) {
+        const u = unidades.find((x) => x.codigo === uni);
+        const ocultoEnAlm = u && esPosicionAlmacen(u.ubicacionActual.posX, u.ubicacionActual.posY) && !estaEnRuta(u);
+        if (u && !ocultoEnAlm) {
+          setSeleccion({ tipo: 'vehiculo', codigo: uni });
+          const pos = posicionDibujada(u);
+          enfocarPunto(pos.posX, pos.posY);
+        } else {
+          setSeleccion(null);
+        }
+        return;
+      }
+      if (!uni && !ped && !alm) {
+        setSeleccion((curr) => (curr?.tipo === 'vehiculo' ? null : curr));
+      }
+    }
+    if (alm !== prev.almacen) {
+      if (alm) {
+        setSeleccion({ tipo: 'almacen', codigo: alm });
+        const a = almacenes.find((x) => x.codigo === alm);
+        if (a?.ubicacion) enfocarPunto(a.ubicacion.posX, a.ubicacion.posY);
+        return;
+      }
+      if (!uni && !ped) {
+        setSeleccion((curr) => (curr?.tipo === 'almacen' ? null : curr));
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPedidoCodigo, selectedUnidadCodigo, selectedAlmacenCodigo]);
+
+  // Esc cierra el popup o cancela el modo "elegir ubicación en el mapa"
+  useEffect(() => {
+    if (!hayResaltado && !eligiendoUbicacion) return;
+    const alTeclear = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (eligiendoUbicacion) onCancelarElegirUbicacion?.();
+      else limpiarRef.current();
+    };
     window.addEventListener('keydown', alTeclear);
     return () => window.removeEventListener('keydown', alTeclear);
-  }, [seleccion]);
+  }, [hayResaltado, eligiendoUbicacion, onCancelarElegirUbicacion]);
 
   // Si el vehículo seleccionado está en el almacén y no está en ruta, cerrar el popup
   useEffect(() => {
@@ -852,6 +1017,11 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
                 </FilaPopup>
               );
             })()}
+            {u.estadoOperativo === 'EN_REFRIGERIO' && (
+              <FilaPopup etiqueta="Refrigerio">
+                <span className="font-semibold text-sky-700">Conductor comiendo en el almacén (60 min): no se le puede asignar</span>
+              </FilaPopup>
+            )}
             <FilaPopup etiqueta="Ubicación">({u.ubicacionActual.posX}, {u.ubicacionActual.posY})</FilaPopup>
             {u.estadoOperativo !== 'AVERIADA' && u.estadoOperativo !== 'EN_MANTENIMIENTO' && (
               <div className="pt-1">
@@ -916,7 +1086,7 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
     const p = pedidos.find((x) => x.codigo === seleccion.codigo);
     if (!p) return null;
     const cri = CRITICIDAD[p.criticidad] ?? { texto: p.criticidad, clase: 'bg-gray-50 text-gray-700 border-gray-200' };
-    const asignado = rutas.find((r) => (r.codigosPedidos ?? []).includes(p.codigo))?.unidadCodigo;
+    const asignados = listaRutas.filter((r) => (r.codigosPedidos ?? []).includes(p.codigo)).map((r) => r.unidadCodigo);
     const cantidad = campo(p, ['cantidad', 'cantidadPaquetes', 'cantidadProductos', 'numPaquetes']);
     const limite = campo(p, ['fechaHoraLimite', 'fechaLimite', 'plazoLimite', 'horaLimite', 'fechaEntregaLimite']);
     const cliente = campo(p, ['clienteNombre', 'cliente', 'idCliente', 'codigoCliente']);
@@ -935,7 +1105,7 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
           )}
           {cliente !== undefined && <FilaPopup etiqueta="Cliente">{String(cliente)}</FilaPopup>}
           <FilaPopup etiqueta="Destino">({p.destino.posX}, {p.destino.posY})</FilaPopup>
-          <FilaPopup etiqueta="Asignado a">{asignado ?? 'Sin asignar'}</FilaPopup>
+          <FilaPopup etiqueta="Asignado a">{asignados.length > 0 ? asignados.join(', ') : 'Sin asignar'}</FilaPopup>
         </>
       ),
     };
@@ -945,14 +1115,32 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
     <div ref={contenedorRef} className="relative w-full h-full min-h-[480px] bg-[#f8fafc] rounded-xl border border-gray-200 overflow-hidden">
       <svg
         ref={svgRef}
-        className={`w-full h-full bg-[#f8fafc] touch-none ${arrastrando ? 'cursor-grabbing' : 'cursor-grab'}`}
+        className={`w-full h-full bg-[#f8fafc] touch-none ${
+          arrastrando ? 'cursor-grabbing' : eligiendoUbicacion ? 'cursor-crosshair' : 'cursor-grab'
+        }`}
         viewBox={viewBox}
-        preserveAspectRatio="xMidYMid slice"
+        preserveAspectRatio="xMidYMid meet"
         onPointerDown={alPresionar}
         onPointerMove={alMover}
         onPointerUp={alSoltar}
         onPointerLeave={alSoltar}
-        onClick={() => { if (!huboArrastre.current) setSeleccion(null); }}
+        onClickCapture={(e) => {
+          if (!eligiendoUbicacion || !onElegirUbicacion) return;
+          e.stopPropagation();
+          if (huboArrastre.current) return;
+          const svg = svgRef.current;
+          const ctm = svg?.getScreenCTM();
+          if (!svg || !ctm) return;
+          const pt = svg.createSVGPoint();
+          pt.x = e.clientX;
+          pt.y = e.clientY;
+          const local = pt.matrixTransform(ctm.inverse());
+          onElegirUbicacion({
+            posX: Math.round(limitar(local.x, 0, 70)),
+            posY: Math.round(limitar(50 - local.y, 0, 50)),
+          });
+        }}
+        onClick={() => { if (!huboArrastre.current) limpiarSeleccion(); }}
       >
         {/* Sombra suave para que pines, vehículos y almacenes resalten sobre la cuadrícula */}
         <defs>
@@ -998,10 +1186,12 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
             return null; // si la unidad está en el almacén y no en ruta, no mostrar trazo residual
           }
           const codigoSel = seleccion?.tipo === 'vehiculo' ? seleccion.codigo : selectedUnidadCodigo;
-          const contienePedidoSel = !!selectedPedidoCodigo && (r.codigosPedidos?.includes(selectedPedidoCodigo) ?? false);
+          const contienePedidoSel =
+            !!pedidoSelCodigo &&
+            (r.codigosPedidos?.includes(pedidoSelCodigo) ?? false) &&
+            (!selectedUnidadCodigo || r.unidadCodigo === selectedUnidadCodigo);
           const esSel = (codigoSel === r.unidadCodigo) || contienePedidoSel;
-          const hayOtraSel = (!!codigoSel && !esSel) || (!!selectedPedidoCodigo && !contienePedidoSel);
-          const colorRuta = (unidadRuta && COLOR_TIPO[unidadRuta.tipoNombre]) ?? '#2563EB';
+          const hayOtraSel = (!!codigoSel || !!pedidoSelCodigo) && !esSel;
           let d: string;
           const trazado = trazados.get(r.unidadCodigo);
           const dibujado = recorrido.current.get(r.unidadCodigo);
@@ -1073,44 +1263,66 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
           })}
 
         {/* Pedidos: pin de ubicación con una caja; el color indica su criticidad (semáforo).
-            La punta del pin marca el punto exacto de entrega. */}
-        {pedidosVisibles.map((p) => {
+            La punta del pin marca el punto exacto de entrega. El seleccionado queda al frente y resalta como los vehículos. */}
+        {pedidosOrdenados.map((p) => {
           const px = toSvgX(p.destino.posX);
           const py = toSvgY(p.destino.posY);
           const color = COLOR_CRITICIDAD[p.criticidad] ?? '#2563EB';
-            const esPedidoSel =
-              (seleccion?.tipo === 'pedido' && seleccion.codigo === p.codigo) ||
-              selectedPedidoCodigo === p.codigo;
-            return (
-              <g
-                key={`pedido-${p.id}`}
-                data-sel={`pedido:${p.codigo}`}
-                className="cursor-pointer"
-                onClick={(e) => {
-                  onSelectPedido?.(p.codigo);
-                  clicIcono(e, { tipo: 'pedido', codigo: p.codigo });
-                }}
-              >
-                <title>{`Pedido ${p.codigo}`}</title>
-                {esPedidoSel && (
-                  <circle cx={px} cy={py - TAMANO_ICONO * 0.6} r={TAMANO_ICONO * 0.85} fill="none" stroke="#2563EB" strokeWidth="0.18" className="animate-pulse" />
-                )}
-              <g transform={`translate(${px}, ${py}) scale(${ESCALA_PIN})`} filter="url(#sombraIcono)">
+          const esPedidoSel = pedidoSelCodigo === p.codigo;
+          const atenuarPedido = !!pedidoSelCodigo && !esPedidoSel;
+          const escalaPin = esPedidoSel ? ESCALA_PIN * 1.25 : ESCALA_PIN;
+          const altoPin = esPedidoSel ? TAMANO_ICONO * 1.25 : TAMANO_ICONO;
+          return (
+            <g
+              key={`pedido-${p.id}`}
+              data-sel={`pedido:${p.codigo}`}
+              className="cursor-pointer"
+              opacity={atenuarPedido ? 0.35 : 1}
+              onClick={(e) => {
+                if (!huboArrastre.current) onSelectPedido?.(esPedidoSel ? null : p.codigo);
+                clicIcono(e, { tipo: 'pedido', codigo: p.codigo });
+              }}
+            >
+              <title>{`Pedido ${p.codigo}`}</title>
+              {esPedidoSel && (
+                <>
+                  <circle
+                    cx={px}
+                    cy={py - altoPin * 0.62}
+                    r={TAMANO_ICONO * 1.2}
+                    fill="#3B82F6"
+                    fillOpacity="0.16"
+                    stroke="#60A5FA"
+                    strokeWidth="0.14"
+                    className="animate-pulse"
+                  />
+                  <circle
+                    cx={px}
+                    cy={py - altoPin * 0.62}
+                    r={TAMANO_ICONO * 0.85}
+                    fill="none"
+                    stroke="#2563EB"
+                    strokeWidth="0.2"
+                    className="animate-pulse"
+                  />
+                </>
+              )}
+              <g transform={`translate(${px}, ${py}) scale(${escalaPin})`} filter="url(#sombraIcono)">
                 <PinPedido color={color} />
               </g>
               <text
                 x={px}
-                y={py - TAMANO_ICONO - 0.15}
+                y={py - altoPin - 0.18}
                 textAnchor="middle"
-                fontSize="0.4"
+                fontSize={esPedidoSel ? '0.52' : '0.4'}
                 fontWeight="bold"
-                fill="#334155"
+                fill={esPedidoSel ? '#1D4ED8' : '#334155'}
                 stroke="white"
-                strokeWidth="0.12"
+                strokeWidth={esPedidoSel ? '0.16' : '0.12'}
                 paintOrder="stroke"
                 className="select-none"
               >
-                {vista.zoom >= 3 ? p.codigo : codigoCorto(p.codigo)}
+                {esPedidoSel || vista.zoom >= 3 ? p.codigo : codigoCorto(p.codigo)}
               </text>
             </g>
           );
@@ -1142,9 +1354,11 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
             (seleccion?.tipo === 'almacen' && seleccion.codigo === alm.codigo) ||
             selectedAlmacenCodigo === alm.codigo;
 
+          const semAlmEtq =
+            semAlm === 'VACIO' ? 'Vacío' : semAlm === 'ROJO' ? 'Crítico' : semAlm === 'AMBAR' ? 'Medio' : 'Óptimo';
           const tooltip = isCentral
-            ? `${alm.nombre} · Stock Ilimitado`
-            : `${alm.nombre} · Stock: ${stockAlm}/${capAlm} u (${pctAlm}%) · Semáforo: ${semAlm}`;
+            ? `${alm.nombre} · Stock ilimitado`
+            : `${alm.nombre} · Stock: ${stockAlm}/${capAlm} u (${pctAlm}%) · Semáforo: ${semAlmEtq}`;
 
           return (
             <g
@@ -1153,27 +1367,39 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
               transform={`translate(${ax}, ${ay})`}
               className="cursor-pointer"
               onClick={(e) => {
-                onSelectAlmacen?.(alm.codigo);
+                if (!huboArrastre.current) onSelectAlmacen?.(esSel ? null : alm.codigo);
                 clicIcono(e, { tipo: 'almacen', codigo: alm.codigo });
               }}
             >
               <title>{tooltip}</title>
+              {/* Anillo de semáforo + vacío visible en el ícono del almacén (C21) */}
+              {!isCentral && (
+                <circle
+                  r={TAMANO_ICONO * 0.92}
+                  fill={semAlmColor}
+                  fillOpacity="0.18"
+                  stroke={semAlmColor}
+                  strokeWidth="0.22"
+                  className="transition-colors duration-500"
+                />
+              )}
               {esSel && (
-                <circle r={TAMANO_ICONO * 1.15} fill="none" stroke="#60A5FA" strokeWidth="0.18" className="animate-pulse" />
+                <circle r={TAMANO_ICONO * 1.2} fill="none" stroke="#60A5FA" strokeWidth="0.18" className="animate-pulse" />
               )}
               <g transform={`scale(${ESCALA_BODEGA})`} filter="url(#sombraIcono)">
                 <Bodega color={color} letra={letra} />
               </g>
 
-              {/* Indicador visual de semáforo de ocupación del almacén */}
+              {/* Semáforo de stock del almacén: verde > 50 %, ámbar 16-50 %, rojo ≤ 15 %, gris vacío */}
               {!isCentral && (
                 <circle
-                  cx={TAMANO_ICONO * 0.55}
-                  cy={-TAMANO_ICONO * 0.55}
-                  r={0.25}
+                  cx={TAMANO_ICONO * 0.6}
+                  cy={-TAMANO_ICONO * 0.6}
+                  r={0.42}
                   fill={semAlmColor}
                   stroke="#FFFFFF"
-                  strokeWidth="0.08"
+                  strokeWidth="0.12"
+                  className="transition-[fill] duration-500"
                 />
               )}
 
@@ -1183,7 +1409,7 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
                 textAnchor="middle"
                 fontSize="0.45"
                 fontWeight="bold"
-                fill="#1F2937"
+                fill={isCentral || semAlm === 'VERDE' ? '#1F2937' : semAlm === 'VACIO' ? '#6B7280' : semAlmColor}
                 stroke="white"
                 strokeWidth="0.15"
                 paintOrder="stroke"
@@ -1218,6 +1444,7 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
               const uy = toSvgY(gy) + desp * Math.sin(a);
 
               const averiado = u.estadoOperativo === 'AVERIADA';
+              const llevaPedidoSel = unidadesConPedidoSel.has(u.codigo);
               const isSelected =
                 (seleccion?.tipo === 'vehiculo' && seleccion.codigo === u.codigo) ||
                 selectedUnidadCodigo === u.codigo;
@@ -1252,8 +1479,10 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
 
               // Con ruta: posición y giro los pone la animación. Sin ruta: se ubica directo.
               const sobreRuta = trazados.has(u.codigo) && !averiado;
-              const tooltipU = `${u.tipoNombre} ${u.codigo} · Carga: ${u.cargaActual}/${capU} (${pctU}%) · Semáforo: ${semU}${
-                averiado ? ' · averiado' : enMovimiento ? ' · en ruta' : ' · detenido'
+              const semUEtq =
+                semU === 'VACIO' ? 'Vacío' : semU === 'ROJO' ? 'Lleno' : semU === 'AMBAR' ? 'Medio' : 'Bajo';
+              const tooltipU = `${u.tipoNombre} ${u.codigo} · Carga: ${u.cargaActual}/${capU} (${pctU}%) · Semáforo: ${semUEtq}${
+                averiado ? ' · averiado' : u.estadoOperativo === 'EN_REFRIGERIO' ? ' · en refrigerio' : enMovimiento ? ' · en ruta' : ' · detenido'
               }`;
 
               elementos.push(
@@ -1266,23 +1495,33 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
                   }}
                   data-sel={`vehiculo:${u.codigo}`}
                   onClick={(e) => {
-                    onSelectUnidad(u.codigo);
+                    if (!huboArrastre.current) onSelectUnidad(isSelected ? null : u.codigo);
                     clicIcono(e, { tipo: 'vehiculo', codigo: u.codigo });
                   }}
                   className="cursor-pointer"
                   transform={sobreRuta ? undefined : `translate(${ux} ${uy})`}
                 >
                   <title>{tooltipU}</title>
-                  {isSelected && <circle r={TAMANO_ICONO * 0.85} fill="none" stroke="#60A5FA" strokeWidth="0.16" className="animate-pulse" />}
+                  {/* Halo de semáforo + vacío según stock/ocupación de la UT (C27) */}
+                  <circle
+                    r={TAMANO_ICONO * 0.62}
+                    fill={semUColor}
+                    fillOpacity="0.2"
+                    stroke={semUColor}
+                    strokeWidth="0.16"
+                  />
+                  {(isSelected || llevaPedidoSel) && (
+                    <circle r={TAMANO_ICONO * 0.9} fill="none" stroke={llevaPedidoSel ? '#2563EB' : '#60A5FA'} strokeWidth="0.16" className="animate-pulse" />
+                  )}
 
                   {/* Badge semáforo de ocupación de la UT */}
                   <circle
-                    cx={-TAMANO_ICONO * 0.45}
-                    cy={-TAMANO_ICONO * 0.45}
-                    r={0.2}
+                    cx={-TAMANO_ICONO * 0.48}
+                    cy={-TAMANO_ICONO * 0.48}
+                    r={0.26}
                     fill={semUColor}
                     stroke="#FFFFFF"
-                    strokeWidth="0.06"
+                    strokeWidth="0.07"
                   />
 
                   {/* 2) Grupo interior: gira sobre el centro del vehículo (el eje Y del SVG va hacia abajo,
@@ -1302,6 +1541,16 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
                       <VehiculoRealista tipo={u.tipoNombre} color={color} />
                     </g>
                   </g>
+
+                  {/* En refrigerio: insignia celeste con una taza (el conductor come en el almacén, no sale) */}
+                  {u.estadoOperativo === 'EN_REFRIGERIO' && (
+                    <g transform={`translate(${TAMANO_ICONO * 0.5}, ${-TAMANO_ICONO * 0.55})`}>
+                      <title>En refrigerio: conductor comiendo en el almacén (60 min), no se le puede asignar</title>
+                      <circle r="0.48" fill="#0EA5E9" stroke="#FFFFFF" strokeWidth="0.08" />
+                      <path d="M-0.24,-0.14 h0.36 v0.22 a0.18,0.18 0 0 1 -0.36,0 z" fill="#FFFFFF" />
+                      <path d="M0.12,-0.08 a0.09,0.09 0 0 1 0,0.16" fill="none" stroke="#FFFFFF" strokeWidth="0.06" />
+                    </g>
+                  )}
 
                   {/* Averiado: triángulo de advertencia con el color de riesgo y el número de su tipo
                       (1 leve · 2 moderada · 3 grave). Late para llamar la atención. No gira. */}
@@ -1356,7 +1605,7 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
             <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: contenidoPopup.color }} />
             <span className="font-bold text-gray-900 truncate flex-1">{contenidoPopup.titulo}</span>
             {contenidoPopup.insignia}
-            <button type="button" onClick={() => setSeleccion(null)} aria-label="Cerrar" className="text-gray-400 hover:text-gray-700 shrink-0">
+            <button type="button" onClick={limpiarSeleccion} aria-label="Cerrar" className="text-gray-400 hover:text-gray-700 shrink-0">
               <X size={14} />
             </button>
           </div>
@@ -1365,54 +1614,133 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
         </div>
       )}
 
-      {/* Indicadores globales de ocupación (G01–G04): esquina superior izquierda del mapa */}
+      {/* Indicadores globales de ocupación (G01–G04): botón pequeño en la esquina superior izquierda;
+          el cuadro se muestra o se esconde con él para no tapar los pedidos */}
       {ocupacionGlobal && (
-        <div className="absolute top-3 left-3 z-10 w-48 rounded-lg border border-gray-200 bg-white/60 backdrop-blur-sm shadow-sm px-3 py-2 select-none">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 mb-1.5">Ocupación global</div>
-          {([
-            ['Flota', ocupacionGlobal.flota],
-            ['Almacenes', ocupacionGlobal.almacenes],
-          ] as const).map(([etiqueta, ind]) => (
-            <div key={etiqueta} className="flex items-center gap-2 py-0.5" title={ind.detalle}>
-              <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: ind.color }} />
-              <span className="w-20 text-xs text-gray-700 truncate">{etiqueta}</span>
-              <div className="flex-1 h-1.5 rounded-full bg-gray-100 overflow-hidden">
-                <div
-                  className="h-1.5 rounded-full transition-[width] duration-500"
-                  style={{ width: `${Math.min(100, Math.max(0, ind.pct))}%`, backgroundColor: ind.color }}
-                />
-              </div>
-              <span className="w-9 text-right text-xs font-bold text-gray-900">{ind.pct}%</span>
+        <AnclaBorde anclaje={anclaOcupacion} onMover={setAnclaOcupacion} className={showOcupacion ? 'z-20' : ''}>
+          {() => (<>
+          <button
+            type="button"
+            onClick={() => setShowOcupacion(!showOcupacion)}
+            title={showOcupacion ? 'Ocultar ocupación global' : 'Ver ocupación global (flota y almacenes)'}
+            aria-label="Ocupación global"
+            aria-expanded={showOcupacion}
+            className={`flex items-center justify-center w-8 h-8 rounded-lg border shadow-sm transition-colors ${
+              showOcupacion
+                ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
+                : 'bg-white/90 hover:bg-white text-gray-700 border-gray-300'
+            }`}
+          >
+            <Gauge className="w-4 h-4" />
+          </button>
+          {showOcupacion && (
+            <div className={`absolute ${haciaDentro(anclaOcupacion)} w-48 rounded-lg border border-gray-200 bg-white/60 backdrop-blur-sm shadow-sm px-3 py-2`}>
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 mb-1.5">Ocupación global</div>
+              {([
+                ['Flota', ocupacionGlobal.flota],
+                ['Almacenes', ocupacionGlobal.almacenes],
+              ] as const).map(([etiqueta, ind]) => (
+                <div key={etiqueta} className="flex items-center gap-2 py-0.5" title={ind.detalle}>
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: ind.color }} />
+                  <span className="w-20 text-xs text-gray-700 truncate">{etiqueta}</span>
+                  <div className="flex-1 h-1.5 rounded-full bg-gray-100 overflow-hidden">
+                    <div
+                      className="h-1.5 rounded-full transition-[width] duration-500"
+                      style={{ width: `${Math.min(100, Math.max(0, ind.pct))}%`, backgroundColor: ind.color }}
+                    />
+                  </div>
+                  <span className="w-9 text-right text-xs font-bold text-gray-900">{ind.pct}%</span>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
+          </>)}
+        </AnclaBorde>
+      )}
+
+      {/* Acceso rápido en Operación día a día para abrir la pestaña de agregación de pedidos */}
+      {onAbrirAgregarPedido && (
+        <AnclaBorde anclaje={anclaPedido} onMover={setAnclaPedido}>
+          {() => (
+        <button
+          type="button"
+          onClick={onAbrirAgregarPedido}
+          title="Abrir formulario para agregar un nuevo pedido"
+          aria-expanded={agregarPedidoAbierto}
+          className={`inline-flex whitespace-nowrap items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
+            agregarPedidoAbierto
+              ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
+              : 'bg-white/95 hover:bg-white text-(--color-brand-600) border-(--color-brand-500)/40'
+          }`}
+        >
+          <PackagePlus className="w-3.5 h-3.5" />
+          Agregar pedido
+        </button>
+          )}
+        </AnclaBorde>
+      )}
+
+      {/* Aviso flotante cuando el operador está eligiendo la coordenada de un pedido en el mapa */}
+      {eligiendoUbicacion && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-full border border-(--color-brand-500) bg-white/95 px-3.5 py-1.5 shadow-md text-xs font-semibold text-(--color-ink-900)">
+          <span className="w-2 h-2 rounded-full bg-(--color-brand-500) animate-pulse" aria-hidden="true" />
+          <span>Haz clic en el mapa para fijar el destino</span>
+          {onCancelarElegirUbicacion && (
+            <button
+              type="button"
+              onClick={onCancelarElegirUbicacion}
+              className="ml-1 rounded-full bg-gray-100 hover:bg-gray-200 px-2 py-0.5 text-[11px] font-bold text-gray-600"
+            >
+              Cancelar
+            </button>
+          )}
         </div>
       )}
 
-      {/* Rosa de los vientos (Norte), a la derecha para que siga visible al abrir el panel */}
-      <div className="absolute top-3 right-4 flex flex-col items-center select-none pointer-events-none opacity-80">
-        <span className="text-xs font-black text-gray-800 leading-none mb-0.5">N</span>
-        <svg className="w-3 h-5 fill-gray-800" viewBox="0 0 24 36"><polygon points="12,0 20,20 12,14 4,20" /></svg>
-      </div>
+      {/* Norte y controles de zoom (acercar, alejar, vista inicial, pantalla completa): en columna si están a un
+          costado y en fila si están arriba o abajo */}
+      <AnclaBorde anclaje={anclaZoom} onMover={setAnclaZoom}>
+        {(borde) => {
+          const enFila = borde === 'arriba' || borde === 'abajo';
+          const separador = enFila ? 'border-l border-gray-200' : 'border-t border-gray-200';
+          const boton = `p-1.5 hover:bg-white text-gray-700 ${separador}`;
+          return (
+            <div className={`flex ${enFila ? 'flex-row' : 'flex-col'} items-center rounded-lg border border-gray-300 bg-white/90 shadow-sm overflow-hidden`}>
+              <div className="flex flex-col items-center px-2 py-1 opacity-80" title="Norte (arrastra para mover)">
+                <span className="text-[10px] font-black text-gray-800 leading-none">N</span>
+                <svg className="w-2.5 h-3.5 fill-gray-800" viewBox="0 0 24 36"><polygon points="12,0 20,20 12,14 4,20" /></svg>
+              </div>
+              <button type="button" onClick={() => zoomAnimado(vista.zoom * 1.5)} title="Acercar" className={boton}>
+                <Plus className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={() => zoomAnimado(vista.zoom / 1.5)} title="Alejar" className={boton}>
+                <Minus className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={vistaInicial} title="Vista inicial" className={boton}>
+                <Maximize2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={alternarPantallaCompleta}
+                title={pantallaCompleta ? 'Salir de pantalla completa' : 'Pantalla completa'}
+                aria-pressed={pantallaCompleta}
+                className={boton}
+              >
+                {pantallaCompleta ? <Shrink className="w-4 h-4" /> : <Expand className="w-4 h-4" />}
+              </button>
+            </div>
+          );
+        }}
+      </AnclaBorde>
 
-      {/* Controles de zoom: acercar, alejar y volver a la vista inicial */}
-      <div className="absolute top-12 right-3 z-10 flex flex-col rounded-lg border border-gray-300 bg-white/90 shadow-sm overflow-hidden">
-        <button type="button" onClick={() => zoomAnimado(vista.zoom * 1.5)} title="Acercar" className="p-1.5 hover:bg-white text-gray-700">
-          <Plus className="w-4 h-4" />
-        </button>
-        <button type="button" onClick={() => zoomAnimado(vista.zoom / 1.5)} title="Alejar" className="p-1.5 hover:bg-white text-gray-700 border-t border-gray-200">
-          <Minus className="w-4 h-4" />
-        </button>
-        <button type="button" onClick={vistaInicial} title="Vista inicial" className="p-1.5 hover:bg-white text-gray-700 border-t border-gray-200">
-          <Maximize2 className="w-4 h-4" />
-        </button>
-      </div>
-
-      {/* Botón de leyenda: en la esquina inferior derecha, flotando sobre el mapa (no lo mueve) */}
+      {/* Botón de leyenda, flotando sobre el mapa */}
+      <AnclaBorde anclaje={anclaLeyenda} onMover={setAnclaLeyenda}>
+        {() => (
       <button
         onClick={() => setShowLeyenda(!showLeyenda)}
         title={showLeyenda ? 'Ocultar leyenda' : 'Ver leyenda'}
         aria-expanded={showLeyenda}
-        className={`absolute bottom-3 right-3 z-10 flex items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
+        className={`flex items-center gap-1.5 h-8 px-3 rounded-lg border shadow-sm text-xs font-semibold transition-colors ${
           showLeyenda
             ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
             : 'bg-white/90 hover:bg-white text-gray-700 border-gray-300'
@@ -1421,12 +1749,18 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
         <Info className="w-3.5 h-3.5" />
         Leyenda
       </button>
+        )}
+      </AnclaBorde>
 
-      {/* La leyenda se abre justo encima del botón */}
+      {/* La leyenda se abre en el mismo lado que su botón */}
       {showLeyenda && (
         // Ocupa como máximo el alto del mapa (de arriba hasta el botón): si no entra, la leyenda hace scroll
         // por dentro en vez de cortarse arriba. El espacio vacío deja pasar los clics al mapa.
-        <div className="absolute top-3 bottom-13 right-3 z-20 flex flex-col justify-end pointer-events-none">
+        <div
+          className={`absolute top-13 bottom-13 z-20 flex flex-col pointer-events-none ${
+            anclaLeyenda.borde === 'izquierda' ? 'left-28' : anclaLeyenda.borde === 'derecha' ? 'right-28' : anclaLeyenda.pos < 0.5 ? 'left-3' : 'right-3'
+          } ${anclaLeyenda.borde === 'arriba' ? 'justify-start' : 'justify-end'}`}
+        >
           <div className="pointer-events-auto min-h-0 flex">
             <LeyendaMapa onClose={() => setShowLeyenda(false)} escenario={escenario} />
           </div>
