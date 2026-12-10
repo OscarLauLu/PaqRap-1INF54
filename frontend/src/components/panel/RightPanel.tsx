@@ -215,8 +215,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onCambiarFiltros,
 }) => {
   // El detalle de cada vehículo, almacén y pedido se ve en el mapa: al hacer clic en su ícono se abre un popup.
-  // Tarjetas abiertas (pueden ser varias). Al inicio solo "Mostrar en el mapa".
-  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set(['mapa']));
+  // Tarjetas abiertas (pueden ser varias). Al inicio todas cerradas.
+  const [abiertas, setAbiertas] = useState<Set<string>>(() => new Set());
   const [filtrosLocal, setFiltrosLocal] = useState<FiltrosPanel>(FILTROS_VACIOS);
   const filtros = filtrosProp ?? filtrosLocal;
   const setFiltros = (f: FiltrosPanel) => (onCambiarFiltros ? onCambiarFiltros(f) : setFiltrosLocal(f));
@@ -630,7 +630,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
       {/* ===== Pedidos en riesgo: los que hay que vigilar para no incumplir el plazo ===== */}
       <Tarjeta
-        titulo={`Pedidos en riesgo (${enRiesgo.length})`}
+        titulo={`En riesgo (${enRiesgo.length})`}
         Icono={Siren}
         id="tarjeta-riesgo"
         insignia={{ texto: nCriticos > 0 ? `${nCriticos} ${nCriticos === 1 ? 'crítico' : 'críticos'}` : 'sin críticos', tono: nCriticos > 0 ? 'rojo' : 'gris' }}
@@ -663,7 +663,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       </Tarjeta>
 
       {/* ===== Vehículos: resumen y lista detallada de UT con semáforo y pedidos ===== */}
-      <Tarjeta titulo={`Unidades de Transporte (${unidades.length})`} Icono={CarIcon} id="tarjeta-vehiculos" insignia={{ texto: `${nEnRutaUT} en ruta`, tono: 'gris' }} abierta={abiertas.has('vehiculos')} onToggle={() => toggleSection('vehiculos')}>
+      <Tarjeta titulo={`Unidades (${unidades.length})`} Icono={CarIcon} id="tarjeta-vehiculos" insignia={{ texto: `${nEnRutaUT} en ruta`, tono: 'gris' }} abierta={abiertas.has('vehiculos')} onToggle={() => toggleSection('vehiculos')}>
         <div className="space-y-3">
           <table className="w-full text-[13px] text-(--color-ink-500) text-center">
             <thead>

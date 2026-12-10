@@ -416,7 +416,7 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
       </div>
 
       {/* Lista de Unidades */}
-      <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1 -mr-1 scrollbar-thin">
+      <div className="space-y-1.5">
         {unidadesFiltradas.length === 0 ? (
           <p className="text-center text-xs text-gray-400 py-3">No hay unidades con este filtro.</p>
         ) : (
