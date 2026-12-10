@@ -7,6 +7,8 @@ export interface ParadaRutaApi {
   orden: number;
   pedidoId: number;
   codigoPedido: string;
+  /** Productos de ese pedido que lleva esta parada (un pedido puede repartirse en varias unidades) */
+  cantidadUnidades?: number;
   destino: Ubicacion;
   horaEstimadaLlegada: string;
   /** Acondicionamiento en el cliente (1 h por entrega, FAQ 14) */
@@ -18,6 +20,8 @@ export interface RutaApi {
   id: number;
   codigo: string;
   unidadCodigo: string;
+  almacenOrigenCodigo?: string | null;
+  almacenOrigenNombre?: string | null;
   estado: 'PLANIFICADA' | 'EN_EJECUCION' | 'COMPLETADA' | 'REPLANIFICADA' | string;
   /** Hora simulada en que el vehículo sale del almacén */
   fechaHoraGeneracion?: string;
@@ -33,6 +37,9 @@ export interface RutaApi {
   puntoTrasvase?: Ubicacion | null;
   llegadaTrasvase?: string | null;
   finTrasvase?: string | null;
+  /** Replanificación: esquina donde la unidad en marcha cambió de destino, y a qué hora */
+  puntoDesvio?: Ubicacion | null;
+  horaDesvio?: string | null;
 }
 
 export const rutasApi = {

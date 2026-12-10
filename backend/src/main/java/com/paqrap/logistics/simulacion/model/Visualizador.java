@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,7 @@ public class Visualizador {
     private final BloqueoRepository bloqueoRepository;
     private final AveriaRepository averiaRepository;
     private final RelojSimulado relojSimulado;
+    private final com.paqrap.logistics.pedidos.model.ConfiguracionSemaforo configuracionSemaforo;
 
     /**
      * Compila el estado completo del mapa de operaciones para los clientes conectados (RF-51 a RF-54).
@@ -84,8 +86,13 @@ public class Visualizador {
     public List<Map<String, Object>> obtenerPedidosConSemaforo() {
         List<Pedido> pedidosActivos = pedidoRepository.findByEstadoIn(
                 List.of(EstadoPedido.REGISTRADO, EstadoPedido.PLANIFICADO, EstadoPedido.EN_RUTA, EstadoPedido.ENTREGADO));
+        // La criticidad se evalúa en la hora simulada de la operación, no en la del sistema
+        LocalDateTime ahora = relojSimulado.getInstanteActual();
         return pedidosActivos.stream().map(p -> {
+            boolean pendiente = p.getEstado() != EstadoPedido.ENTREGADO && ahora != null;
+            if (pendiente) p.evaluarCriticidad(configuracionSemaforo, ahora);
             Map<String, Object> map = new HashMap<>();
+            map.put("holguraMin", pendiente && p.getPlazoLimiteEntrega() != null ? p.calcularHolgura(ahora).toMinutes() : null);
             map.put("id", p.getId());
             map.put("codigo", p.getCodigo());
             map.put("cliente", p.getCliente() != null ? p.getCliente().getNombre() : "Desconocido");

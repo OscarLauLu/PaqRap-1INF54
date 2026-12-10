@@ -7,6 +7,11 @@ import lombok.Getter;
  */
 @Getter
 public enum EstadoPedido {
+    /**
+     * Operación diaria: pedido cargado desde un archivo para más tarde. Existe en la BD (sobrevive a un reinicio)
+     * pero aún no "ocurre": no se ve en el mapa ni se planifica hasta su hora de registro, cuando pasa a REGISTRADO.
+     */
+    PROGRAMADO("Programado"),
     REGISTRADO("Registrado"),
     PLANIFICADO("Planificado en Ruta"),
     EN_RUTA("En Ruta de Entrega"),
@@ -20,10 +25,15 @@ public enum EstadoPedido {
     }
 
     public boolean esModificable() {
-        return this == REGISTRADO;
+        return this == REGISTRADO || this == PROGRAMADO;
     }
 
     public boolean esFinal() {
         return this == ENTREGADO || this == CANCELADO;
+    }
+
+    /** Pedido que el sistema ya tiene en curso: ni terminado ni todavía programado para más tarde. */
+    public boolean esVigente() {
+        return !esFinal() && this != PROGRAMADO;
     }
 }

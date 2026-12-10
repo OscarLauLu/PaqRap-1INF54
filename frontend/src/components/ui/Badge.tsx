@@ -17,6 +17,7 @@ export const Badge: React.FC<{ tono: Tono; children: React.ReactNode }> = ({ ton
 );
 
 const TONO_ESTADO_PEDIDO: Record<string, Tono> = {
+  PROGRAMADO: 'gris',
   REGISTRADO: 'ambar',
   PLANIFICADO: 'azul',
   EN_RUTA: 'azul',
@@ -25,6 +26,7 @@ const TONO_ESTADO_PEDIDO: Record<string, Tono> = {
 };
 
 const LABEL_ESTADO_PEDIDO: Record<string, string> = {
+  PROGRAMADO: 'Programado',
   REGISTRADO: 'Por atender',
   PLANIFICADO: 'Planificado',
   EN_RUTA: 'En ruta',

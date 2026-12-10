@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownUp, ChevronDown, ChevronRight, Package, CheckCircle2, Search, X } from 'lucide-react';
+import { ArrowDownUp, ChevronDown, ChevronRight, Package, CheckCircle2, Search, SlidersHorizontal, Wrench, X } from 'lucide-react';
 import type { Pedido, RelojSimuladoData, UnidadTransporte } from '../../types';
 import { nivelSemaforoUT, type SemaforoUT } from '../../hooks/filtros';
 import { VehiculoRealista } from '../mapa/IconosMapa';
@@ -16,11 +16,16 @@ interface ListaUnidadesPanelProps {
   unidades: UnidadTransporte[];
   pedidos: Pedido[];
   rutas?: RutaInfoBasica[];
+  rutasDetalle?: RutaApi[];
   selectedUnidadCodigo: string | null;
   onSelectUnidad: (codigo: string) => void;
+  selectedPedidoCodigo?: string | null;
+  onSelectPedido?: (codigo: string) => void;
   filtroSemaforo?: SemaforoUT;
   onCambiarFiltroSemaforo?: (sem: SemaforoUT) => void;
   reloj?: RelojSimuladoData;
+  /** Botón 🔧 de cada fila: abre el registro de avería con esa unidad ya elegida */
+  onAveriar?: (codigo: string) => void;
 }
 
 const COLOR_TIPO: Record<string, string> = {
@@ -39,17 +44,38 @@ const SEMAFORO_CONFIG: Record<
   ROJO: { etiqueta: 'Lleno', badgeClase: 'bg-red-50 text-red-700 border-red-300', dotColor: '#EF4444' },
 };
 
-// Ordenamientos de la lista: ocupación, hora de salida y hora de llegada a su destino (Sí4)
+// Ordenamientos de la lista: hora de llegada, hora de salida, ocupación y código (Sí4)
 type Orden = 'desc' | 'asc' | 'salidaAsc' | 'salidaDesc' | 'llegadaAsc' | 'llegadaDesc' | 'codigo';
+const ORDEN_POR_DEFECTO: Orden = 'llegadaAsc'; // en paquetería importa más "quién llega pronto"
 const ORDENES: { valor: Orden; etiqueta: string }[] = [
-  { valor: 'desc', etiqueta: 'Ocupación: Mayor a Menor' },
-  { valor: 'asc', etiqueta: 'Ocupación: Menor a Mayor' },
-  { valor: 'salidaAsc', etiqueta: 'Hora salida: Más temprana (Asc)' },
-  { valor: 'salidaDesc', etiqueta: 'Hora salida: Más tardía (Desc)' },
   { valor: 'llegadaAsc', etiqueta: 'Hora llegada: Más temprana (Asc)' },
   { valor: 'llegadaDesc', etiqueta: 'Hora llegada: Más tardía (Desc)' },
+  { valor: 'salidaAsc', etiqueta: 'Hora salida: Más temprana (Asc)' },
+  { valor: 'salidaDesc', etiqueta: 'Hora salida: Más tardía (Desc)' },
+  { valor: 'desc', etiqueta: 'Ocupación: Mayor a Menor' },
+  { valor: 'asc', etiqueta: 'Ocupación: Menor a Mayor' },
   { valor: 'codigo', etiqueta: 'Por Código' },
 ];
+
+// Chips rápidos por estado operativo
+type FiltroEstado = 'TODAS' | 'EN_RUTA' | 'AVERIADAS' | 'REFRIGERIO' | 'DISPONIBLES';
+const CHIPS_ESTADO: { valor: FiltroEstado; etiqueta: string }[] = [
+  { valor: 'TODAS', etiqueta: 'Todas' },
+  { valor: 'EN_RUTA', etiqueta: 'En ruta' },
+  { valor: 'AVERIADAS', etiqueta: 'Averiadas' },
+  { valor: 'REFRIGERIO', etiqueta: 'Refrig.' },
+  { valor: 'DISPONIBLES', etiqueta: 'Disp.' },
+];
+
+const coincideEstado = (u: UnidadTransporte, f: FiltroEstado): boolean => {
+  switch (f) {
+    case 'EN_RUTA': return u.estadoOperativo === 'EN_RUTA';
+    case 'AVERIADAS': return u.estadoOperativo === 'AVERIADA' || u.estadoOperativo === 'EN_MANTENIMIENTO';
+    case 'REFRIGERIO': return u.estadoOperativo === 'EN_REFRIGERIO';
+    case 'DISPONIBLES': return u.estadoOperativo === 'DISPONIBLE';
+    default: return true;
+  }
+};
 
 /** "2026-09-01T08:30:00" → "08:30" (la hora tal como la manda el simulador) */
 const horaCorta = (iso?: string) => (iso && iso.length >= 16 ? iso.slice(11, 16) : '');
@@ -65,18 +91,26 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
   unidades,
   pedidos,
   rutas = [],
+  rutasDetalle,
   selectedUnidadCodigo,
   onSelectUnidad,
+  selectedPedidoCodigo = null,
+  onSelectPedido,
   filtroSemaforo = 'TODOS',
   onCambiarFiltroSemaforo,
   reloj,
+  onAveriar,
 }) => {
-  const [orden, setOrden] = useState<Orden>('desc');
+  const [orden, setOrden] = useState<Orden>(ORDEN_POR_DEFECTO);
   const [expandido, setExpandido] = useState<string | null>(null);
   const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
-  // Búsqueda de vehículos por texto (código o tipo)
+  // Búsqueda de vehículos por texto (código o tipo) y chip de estado
   const [busquedaTexto, setBusquedaTexto] = useState<string>('');
+  const [filtroEstado, setFiltroEstado] = useState<FiltroEstado>('TODAS');
+
+  // Filtros avanzados (orden, minutos, semáforo): plegados para ver unidades de inmediato
+  const [verAvanzado, setVerAvanzado] = useState(false);
 
   // Búsqueda por distancia en minutos: destino inmediato (llegada) u origen (salida) (Sí4)
   const [busquedaTipo, setBusquedaTipo] = useState<'destino' | 'origen'>('destino');
@@ -99,16 +133,29 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
     return map;
   }, [pedidos]);
 
-  // Mapeo de códigos de pedidos asignados por unidad
-  const pedidosDeUnidad = useMemo(() => {
-    const map = new Map<string, string[]>();
+  // Mapeo de envíos (y cantidad exacta en esta UT) por unidad, incluyendo unidades averiadas (E04/E05)
+  const fuenteRutas = rutasDetalle && rutasDetalle.length > 0 ? rutasDetalle : rutasHorario;
+  const enviosDeUnidad = useMemo(() => {
+    const map = new Map<string, Array<{ codigoPedido: string; cantidadEnUT?: number }>>();
+    fuenteRutas.forEach((r) => {
+      if (r.estado === 'COMPLETADA') return;
+      const pendientes = (r.paradas || [])
+        .filter((p) => !p.entregada && p.codigoPedido)
+        .map((p) => ({ codigoPedido: p.codigoPedido, cantidadEnUT: p.cantidadUnidades }));
+      if (pendientes.length > 0 && !map.has(r.unidadCodigo)) {
+        map.set(r.unidadCodigo, pendientes);
+      }
+    });
     rutas.forEach((r) => {
-      if (r.codigosPedidos && r.codigosPedidos.length > 0) {
-        map.set(r.unidadCodigo, r.codigosPedidos);
+      if (!map.has(r.unidadCodigo) && r.codigosPedidos && r.codigosPedidos.length > 0) {
+        map.set(
+          r.unidadCodigo,
+          r.codigosPedidos.map((c) => ({ codigoPedido: c })),
+        );
       }
     });
     return map;
-  }, [rutas]);
+  }, [fuenteRutas, rutas]);
 
   // Por unidad: horas de salida, llegada a destino, distancias en minutos y tiempos de entrega
   const horarioDeUnidad = useMemo(() => {
@@ -187,19 +234,33 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
     }
   }, [selectedUnidadCodigo]);
 
+  // Cuántas unidades hay por chip de estado (para mostrar el número en cada chip)
+  const conteoEstado = useMemo(() => {
+    const c: Record<FiltroEstado, number> = { TODAS: unidades.length, EN_RUTA: 0, AVERIADAS: 0, REFRIGERIO: 0, DISPONIBLES: 0 };
+    unidades.forEach((u) => {
+      (['EN_RUTA', 'AVERIADAS', 'REFRIGERIO', 'DISPONIBLES'] as const).forEach((f) => {
+        if (coincideEstado(u, f)) c[f] += 1;
+      });
+    });
+    return c;
+  }, [unidades]);
+
   // Filtrado y ordenamiento de unidades
   const unidadesFiltradas = useMemo(() => {
     let lista = [...unidades];
 
-    // Búsqueda por texto (código, placa o tipo de vehículo)
+    // Búsqueda por texto (código o tipo de vehículo)
     if (busquedaTexto.trim() !== '') {
       const q = busquedaTexto.trim().toLowerCase();
       lista = lista.filter(
         (u) =>
           u.codigo.toLowerCase().includes(q) ||
-          u.tipoNombre.toLowerCase().includes(q) ||
-          (u.placa && u.placa.toLowerCase().includes(q))
+          u.tipoNombre.toLowerCase().includes(q)
       );
+    }
+
+    if (filtroEstado !== 'TODAS') {
+      lista = lista.filter((u) => coincideEstado(u, filtroEstado));
     }
 
     if (filtroSemaforo && filtroSemaforo !== 'TODOS') {
@@ -252,167 +313,168 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
     });
 
     return lista;
-  }, [unidades, busquedaTexto, filtroSemaforo, filtroMinutos, busquedaTipo, orden, horarioDeUnidad]);
+  }, [unidades, busquedaTexto, filtroEstado, filtroSemaforo, filtroMinutos, busquedaTipo, orden, horarioDeUnidad]);
+
+  // Cuántos filtros avanzados están puestos (se muestra en el botón aunque esté plegado)
+  const nAvanzados =
+    (orden !== ORDEN_POR_DEFECTO ? 1 : 0) +
+    (filtroMinutos.trim() !== '' ? 1 : 0) +
+    (filtroSemaforo && filtroSemaforo !== 'TODOS' ? 1 : 0);
 
   return (
     <div className="space-y-3">
-      {/* Controles: Búsqueda, Ordenamiento por Hora de Salida, Semáforo y Distancia en minutos */}
       <div className="space-y-2">
-        {/* Cabecera y contador */}
+        {/* Buscador + botón de filtros avanzados */}
+        <div className="flex items-center gap-1.5">
+          <div className="relative flex-1">
+            <input
+              type="text"
+              placeholder="Buscar vehículo (A3, Moto, Bicicleta...)"
+              value={busquedaTexto}
+              onChange={(e) => setBusquedaTexto(e.target.value)}
+              className="w-full bg-white border border-gray-300 rounded-md pl-8 pr-7 py-1.5 text-xs text-ink-900 placeholder-ink-400 focus:outline-none focus:border-brand-500"
+            />
+            <Search size={14} className="absolute left-2.5 top-2 text-ink-400" />
+            {busquedaTexto && (
+              <button
+                type="button"
+                onClick={() => setBusquedaTexto('')}
+                className="absolute right-2 top-2 text-gray-400 hover:text-gray-600"
+                title="Limpiar búsqueda"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setVerAvanzado((v) => !v)}
+            aria-expanded={verAvanzado}
+            title="Orden, minutos y carga"
+            className={`shrink-0 inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-bold transition-colors ${
+              verAvanzado || nAvanzados > 0
+                ? 'border-(--color-brand-500) bg-(--color-brand-50) text-(--color-brand-500)'
+                : 'border-gray-300 bg-white text-(--color-ink-700) hover:bg-gray-50'
+            }`}
+          >
+            <SlidersHorizontal size={13} />
+            Filtros{nAvanzados > 0 ? ` (${nAvanzados})` : ''}
+          </button>
+        </div>
+
+        {/* Chips de estado */}
+        <div className="flex items-center gap-1">
+          {CHIPS_ESTADO.map((chip) => {
+            const activo = filtroEstado === chip.valor;
+            return (
+              <button
+                key={chip.valor}
+                type="button"
+                onClick={() => setFiltroEstado(chip.valor)}
+                className={`flex-1 py-1 rounded text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                  activo
+                    ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
+                    : 'bg-white text-(--color-ink-700) border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                {chip.etiqueta} {conteoEstado[chip.valor]}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Filtros avanzados (plegados por defecto) */}
+        {verAvanzado && (
+          <div className="bg-gray-50/90 border border-gray-200 rounded-lg p-2 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-1">
+              <label htmlFor="ordenar-unidades" className="text-[11px] font-bold text-ink-700 flex items-center gap-1 shrink-0">
+                <ArrowDownUp size={12} className="text-brand-500" />
+                <span>Orden</span>
+              </label>
+              <select
+                id="ordenar-unidades"
+                value={orden}
+                onChange={(e) => setOrden(e.target.value as Orden)}
+                className="bg-white border border-gray-300 rounded px-2 py-1 text-[11px] font-semibold text-ink-900 outline-none flex-1 max-w-[220px] cursor-pointer hover:border-brand-400 truncate"
+              >
+                {ORDENES.map((o) => (
+                  <option key={o.valor} value={o.valor}>{o.etiqueta}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Búsqueda por distancia en minutos al destino inmediato o al origen (Sí4) */}
+            <div className="flex gap-1.5 items-center">
+              <select
+                value={busquedaTipo}
+                onChange={(e) => setBusquedaTipo(e.target.value as 'destino' | 'origen')}
+                className="bg-white border border-gray-300 rounded px-1.5 py-1 text-[11px] font-semibold text-ink-900 outline-none flex-1 truncate"
+                title="Distinguir llegada / salida"
+              >
+                <option value="destino">Al destino inmediato (llegada)</option>
+                <option value="origen">Al origen (salida del almacén)</option>
+              </select>
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="text-[11px] text-gray-500">&le;</span>
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="Min"
+                  value={filtroMinutos}
+                  onChange={(e) => setFiltroMinutos(e.target.value)}
+                  className="w-14 bg-white border border-gray-300 rounded px-1.5 py-1 text-[11px] text-center font-bold text-ink-900 outline-none"
+                />
+                <span className="text-[11px] text-gray-500">min</span>
+                {filtroMinutos && (
+                  <button
+                    type="button"
+                    onClick={() => setFiltroMinutos('')}
+                    className="text-gray-400 hover:text-gray-600 px-1 font-bold text-xs"
+                    title="Limpiar búsqueda por minutos"
+                  >
+                    &times;
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Semáforo de carga (único lugar donde se elige; el chip de arriba lo recuerda si está activo) */}
+            {onCambiarFiltroSemaforo && (
+              <div>
+                <span className="block text-[11px] font-bold text-ink-700 mb-1">Carga</span>
+                <div className="flex items-center gap-1">
+                  {(['TODOS', 'VACIO', 'VERDE', 'AMBAR', 'ROJO'] as const).map((sem) => {
+                    const activo = filtroSemaforo === sem;
+                    return (
+                      <button
+                        key={sem}
+                        type="button"
+                        onClick={() => onCambiarFiltroSemaforo(sem)}
+                        className={`flex-1 py-1 rounded text-[11px] font-bold border transition-colors ${
+                          activo
+                            ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
+                            : 'bg-white text-(--color-ink-700) border-gray-200 hover:bg-gray-50'
+                        }`}
+                      >
+                        {sem === 'TODOS' ? 'Todos' : sem === 'VACIO' ? 'Vacío' : sem === 'VERDE' ? 'Bajo' : sem === 'AMBAR' ? 'Medio' : 'Lleno'}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Contador y orden actual */}
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="font-semibold text-(--color-ink-500)">
             {unidadesFiltradas.length} de {unidades.length} unidades
           </span>
-          <span className="text-[11px] font-medium text-brand-600 bg-brand-50 px-2 py-0.5 rounded border border-brand-200 truncate max-w-[190px]">
+          <span className="text-[11px] font-medium text-brand-600 truncate max-w-[200px]">
             {ORDENES.find((o) => o.valor === orden)?.etiqueta}
           </span>
         </div>
-
-        {/* Barra de búsqueda de vehículos */}
-        <div className="relative">
-          <input
-            type="text"
-            placeholder="Buscar vehículo (AUTO-01, Moto, Bicicleta...)"
-            value={busquedaTexto}
-            onChange={(e) => setBusquedaTexto(e.target.value)}
-            className="w-full bg-white border border-gray-300 rounded-md pl-8 pr-7 py-1.5 text-xs text-ink-900 placeholder-ink-400 focus:outline-none focus:border-brand-500"
-          />
-          <Search size={14} className="absolute left-2.5 top-2 text-ink-400" />
-          {busquedaTexto && (
-            <button
-              type="button"
-              onClick={() => setBusquedaTexto('')}
-              className="absolute right-2 top-2 text-gray-400 hover:text-gray-600"
-              title="Limpiar búsqueda"
-            >
-              <X size={14} />
-            </button>
-          )}
-        </div>
-
-        {/* Capacidad de ordenar por hora de salida y otros criterios */}
-        <div className="bg-gray-50/90 border border-gray-200 rounded-lg p-2 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between gap-1">
-            <label htmlFor="ordenar-unidades" className="text-[11px] font-bold text-ink-700 flex items-center gap-1">
-              <ArrowDownUp size={12} className="text-brand-500" />
-              <span>Ordenar vehículos:</span>
-            </label>
-            <select
-              id="ordenar-unidades"
-              value={orden}
-              onChange={(e) => setOrden(e.target.value as Orden)}
-              className="bg-white border border-gray-300 rounded px-2 py-1 text-[11px] font-semibold text-ink-900 outline-none flex-1 max-w-[190px] cursor-pointer hover:border-brand-400 truncate"
-            >
-              <optgroup label="⏰ Hora de salida (Ruta)">
-                <option value="salidaAsc">Hora salida: Más temprana (Asc)</option>
-                <option value="salidaDesc">Hora salida: Más tardía (Desc)</option>
-              </optgroup>
-              <optgroup label="🏁 Hora de llegada (Destino)">
-                <option value="llegadaAsc">Hora llegada: Más temprana (Asc)</option>
-                <option value="llegadaDesc">Hora llegada: Más tardía (Desc)</option>
-              </optgroup>
-              <optgroup label="📦 Carga y ocupación">
-                <option value="desc">Ocupación: Mayor a Menor</option>
-                <option value="asc">Ocupación: Menor a Mayor</option>
-              </optgroup>
-              <optgroup label="🏷️ Código">
-                <option value="codigo">Por Código</option>
-              </optgroup>
-            </select>
-          </div>
-
-          {/* Botones directos para ordenar por hora de salida */}
-          <div className="flex items-center gap-1.5 pt-0.5 text-[10px]">
-            <span className="text-ink-500 font-semibold shrink-0">Hora de salida:</span>
-            <button
-              type="button"
-              onClick={() => setOrden('salidaAsc')}
-              className={`flex-1 py-1 px-1.5 rounded border text-center font-bold transition-colors ${
-                orden === 'salidaAsc'
-                  ? 'bg-brand-500 text-white border-brand-500 shadow-xs'
-                  : 'bg-white text-ink-700 border-gray-200 hover:bg-gray-100'
-              }`}
-              title="Ordenar por hora de salida más temprana"
-            >
-              &uarr; Más temprana
-            </button>
-            <button
-              type="button"
-              onClick={() => setOrden('salidaDesc')}
-              className={`flex-1 py-1 px-1.5 rounded border text-center font-bold transition-colors ${
-                orden === 'salidaDesc'
-                  ? 'bg-brand-500 text-white border-brand-500 shadow-xs'
-                  : 'bg-white text-ink-700 border-gray-200 hover:bg-gray-100'
-              }`}
-              title="Ordenar por hora de salida más tardía"
-            >
-              &darr; Más tardía
-            </button>
-          </div>
-        </div>
-
-        {/* Búsqueda por distancia en minutos al destino inmediato o al origen (Sí4) */}
-        <div className="bg-gray-50/90 border border-gray-200 rounded-lg p-2 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between text-[11px] font-bold text-(--color-ink-700)">
-            <span>Buscar UT por distancia (minutos)</span>
-            <span className="text-[10px] font-semibold text-brand-600">Distinguir llegada / salida</span>
-          </div>
-          <div className="flex gap-1.5 items-center">
-            <select
-              value={busquedaTipo}
-              onChange={(e) => setBusquedaTipo(e.target.value as 'destino' | 'origen')}
-              className="bg-white border border-gray-300 rounded px-1.5 py-1 text-[11px] font-semibold text-ink-900 outline-none flex-1 truncate"
-            >
-              <option value="destino">Al destino inmediato (llegada)</option>
-              <option value="origen">Al origen (salida del almacén)</option>
-            </select>
-            <div className="flex items-center gap-1 shrink-0">
-              <span className="text-[11px] text-gray-500">&le;</span>
-              <input
-                type="number"
-                min={0}
-                placeholder="Minutos"
-                value={filtroMinutos}
-                onChange={(e) => setFiltroMinutos(e.target.value)}
-                className="w-16 bg-white border border-gray-300 rounded px-1.5 py-1 text-[11px] text-center font-bold text-ink-900 outline-none"
-              />
-              <span className="text-[11px] text-gray-500">min</span>
-              {filtroMinutos && (
-                <button
-                  type="button"
-                  onClick={() => setFiltroMinutos('')}
-                  className="text-gray-400 hover:text-gray-600 px-1 font-bold text-xs"
-                  title="Limpiar búsqueda por minutos"
-                >
-                  &times;
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Botones de filtro por semáforo */}
-        {onCambiarFiltroSemaforo && (
-          <div className="flex items-center gap-1">
-            {(['TODOS', 'VACIO', 'VERDE', 'AMBAR', 'ROJO'] as const).map((sem) => {
-              const activo = filtroSemaforo === sem;
-              return (
-                <button
-                  key={sem}
-                  type="button"
-                  onClick={() => onCambiarFiltroSemaforo(sem)}
-                  className={`flex-1 py-1 rounded text-[11px] font-bold border transition-colors ${
-                    activo
-                      ? 'bg-(--color-brand-500) text-white border-(--color-brand-500)'
-                      : 'bg-white text-(--color-ink-700) border-gray-200 hover:bg-gray-50'
-                  }`}
-                >
-                  {sem === 'TODOS' ? 'Todos' : sem === 'VACIO' ? 'Vacío' : sem === 'VERDE' ? 'Bajo' : sem === 'AMBAR' ? 'Medio' : 'Lleno'}
-                </button>
-              );
-            })}
-          </div>
-        )}
       </div>
 
       {/* Lista de Unidades */}
@@ -427,12 +489,16 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
             const semCfg = SEMAFORO_CONFIG[sem];
             const esSeleccionado = selectedUnidadCodigo === u.codigo;
             const estaExpandido = expandido === u.codigo;
+            const puedeAveriarse = !!onAveriar && u.activo && u.estadoOperativo !== 'AVERIADA';
 
-            // Envíos / pedidos asignados a esta unidad
-            const codigosAsignados = pedidosDeUnidad.get(u.codigo) ?? (u.pedidoAsignado ? [u.pedidoAsignado] : []);
-            const listaPedidos = codigosAsignados
-              .map((cod) => pedidosPorCodigo.get(cod))
-              .filter((p): p is Pedido => p !== undefined);
+            // Envíos / pedidos asignados a esta unidad (con cantidad exacta que lleva esta UT)
+            const asignadosUT = enviosDeUnidad.get(u.codigo) ?? (u.pedidoAsignado ? [{ codigoPedido: u.pedidoAsignado }] : []);
+            const listaPedidos = asignadosUT
+              .map((item) => {
+                const ped = pedidosPorCodigo.get(item.codigoPedido);
+                return ped ? { ped, cantidadEnUT: item.cantidadEnUT ?? ped.cantidad } : null;
+              })
+              .filter((x): x is { ped: Pedido; cantidadEnUT: number } => x !== null);
 
             // Hora de salida y tiempos de entrega de esta unidad
             const salidaMs = horarioDeUnidad.salida.get(u.codigo);
@@ -471,6 +537,11 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                       <span className="text-[10px] text-gray-400 font-medium">({u.tipoNombre})</span>
                       {u.estadoOperativo === 'AVERIADA' && (
                         <span className="text-[9px] font-bold text-red-600 bg-red-100 px-1 py-0.2 rounded">Averiada</span>
+                      )}
+                      {u.estadoOperativo === 'EN_REFRIGERIO' && (
+                        <span className="text-[9px] font-bold text-sky-700 bg-sky-100 px-1 py-0.2 rounded" title="Conductor en su hora de alimentación: no se le asignan entregas">
+                          Refrigerio
+                        </span>
                       )}
                       {/* Hora de salida y llegada a destino inmediato (Sí4) */}
                       <div className="ml-auto flex items-center gap-1.5 text-[10px] text-gray-500 font-medium">
@@ -524,6 +595,22 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                     {pct}%
                   </span>
 
+                  {/* Registrar avería de esta unidad (abre la tarjeta "Averías" con la unidad ya elegida) */}
+                  {puedeAveriarse && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onAveriar?.(u.codigo);
+                      }}
+                      className="p-1 text-gray-400 hover:text-amber-600 hover:bg-amber-50 rounded transition-colors"
+                      title={`Registrar avería de ${u.codigo}`}
+                      aria-label={`Registrar avería de ${u.codigo}`}
+                    >
+                      <Wrench size={14} />
+                    </button>
+                  )}
+
                   {/* Botón para expandir envíos */}
                   <button
                     type="button"
@@ -553,22 +640,35 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                     {listaPedidos.length === 0 ? (
                       <p className="text-gray-400 italic py-1">Sin envíos asignados en este instante.</p>
                     ) : (
-                      listaPedidos.map((ped) => (
-                        <div
-                          key={ped.codigo}
-                          className="flex items-center justify-between bg-white border border-gray-200 rounded px-2 py-1"
-                        >
-                          <div>
-                            <span className="font-bold text-(--color-ink-900) mr-1.5">{ped.codigo}</span>
-                            <span className="text-gray-400 text-[10px]">
-                              Destino ({ped.destino.posX}, {ped.destino.posY})
+                      listaPedidos.map(({ ped, cantidadEnUT }) => {
+                        const esPedSel = selectedPedidoCodigo === ped.codigo;
+                        return (
+                          <button
+                            key={ped.codigo}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectPedido?.(ped.codigo);
+                            }}
+                            title="Clic para resaltar este pedido en el mapa"
+                            className={`w-full flex items-center justify-between rounded border px-2 py-1 text-left cursor-pointer transition-colors ${
+                              esPedSel
+                                ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
+                                : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
+                            }`}
+                          >
+                            <div>
+                              <span className="font-bold text-(--color-ink-900) mr-1.5">{ped.codigo}</span>
+                              <span className="text-gray-400 text-[10px]">
+                                Destino ({ped.destino.posX}, {ped.destino.posY})
+                              </span>
+                            </div>
+                            <span className="font-semibold text-(--color-brand-500)">
+                              {cantidadEnUT} {cantidadEnUT === 1 ? 'paquete' : 'paquetes'}
                             </span>
-                          </div>
-                          <span className="font-semibold text-(--color-brand-500)">
-                            {ped.cantidad} {ped.cantidad === 1 ? 'paquete' : 'paquetes'}
-                          </span>
-                        </div>
-                      ))
+                          </button>
+                        );
+                      })
                     )}
 
                     {/* Tiempo que le tomó cada entrega ya realizada */}
@@ -580,12 +680,26 @@ export const ListaUnidadesPanel: React.FC<ListaUnidadesPanelProps> = ({
                       {entregasHechas.length === 0 ? (
                         <p className="text-gray-400 italic py-0.5">Aún no entrega pedidos.</p>
                       ) : (
-                        entregasHechas.map((t) => (
-                          <div key={t.pedido} className="flex items-center justify-between px-2 py-0.5">
-                            <span className="font-semibold text-(--color-ink-900)">{t.pedido}</span>
-                            <span className="font-bold text-green-700">{formatMinutos(t.minutos)}</span>
-                          </div>
-                        ))
+                        entregasHechas.map((t) => {
+                          const esPedSel = selectedPedidoCodigo === t.pedido;
+                          return (
+                            <button
+                              key={t.pedido}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectPedido?.(t.pedido);
+                              }}
+                              title="Clic para ubicar este pedido en el mapa"
+                              className={`w-full flex items-center justify-between rounded px-2 py-0.5 text-left cursor-pointer transition-colors ${
+                                esPedSel ? 'bg-(--color-brand-50) ring-1 ring-(--color-brand-500)' : 'hover:bg-white'
+                              }`}
+                            >
+                              <span className="font-semibold text-(--color-ink-900)">{t.pedido}</span>
+                              <span className="font-bold text-green-700">{formatMinutos(t.minutos)}</span>
+                            </button>
+                          );
+                        })
                       )}
                     </div>
                   </div>

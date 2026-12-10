@@ -70,10 +70,51 @@ public class CargadorArchivos {
         return archivo.exists() && archivo.isFile() && archivo.canRead() && archivo.length() > 0;
     }
 
+    /** Carga máxima de una unidad (auto): un pedido mayor se divide en partes que una unidad pueda llevar. */
+    public static final int CARGA_MAXIMA_PEDIDO = 24;
+
+    /**
+     * Crea el pedido, dividido en partes de hasta {@link #CARGA_MAXIMA_PEDIDO} unidades si es más grande
+     * (código BASE-SUB1, BASE-SUB2…, con BASE como código padre). Así lo reparten varias unidades.
+     */
+    public static List<Pedido> crearPedidos(String baseCodigo, Cliente cliente, int x, int y, int cantidad,
+                                            TipoEntrega tipo, LocalDateTime registro) {
+        List<Pedido> partes = new ArrayList<>();
+        int restante = cantidad;
+        int sub = 1;
+        while (restante > 0) {
+            int cantSub = Math.min(restante, CARGA_MAXIMA_PEDIDO);
+            boolean dividido = cantidad > CARGA_MAXIMA_PEDIDO;
+            partes.add(Pedido.builder()
+                    .codigo(dividido ? baseCodigo + "-SUB" + sub : baseCodigo)
+                    .codigoPadre(dividido ? baseCodigo : null)
+                    .cantidadUnidades(cantSub)
+                    .fechaHoraRegistro(registro)
+                    .tipoEntrega(tipo)
+                    .plazoLimiteEntrega(registro.plusHours(tipo.getHorasPlazo()))
+                    .estado(EstadoPedido.REGISTRADO)
+                    .destino(new Ubicacion(x, y))
+                    .cliente(cliente)
+                    .build());
+            restante -= cantSub;
+            sub++;
+        }
+        return partes;
+    }
+
     /**
      * Parsea un archivo de pedidos con formato: ##d##h##m,posX,posY,cIdCliente,qq,hl (RF-64).
      */
     public List<Pedido> cargarPedidos(String rutaArchivo) {
+        return cargarPedidos(rutaArchivo, null);
+    }
+
+    /**
+     * Igual que {@link #cargarPedidos(String)}, pero acepta además líneas sin fecha (posX,posY,cIdCliente,qq,hl):
+     * esos pedidos se registran en {@code registroSinFecha} (la hora en que se sube el archivo en la operación
+     * diaria). Si es null, esas líneas se omiten.
+     */
+    public List<Pedido> cargarPedidos(String rutaArchivo, LocalDateTime registroSinFecha) {
         List<Pedido> pedidos = new ArrayList<>();
         if (!validarFormato(rutaArchivo)) {
             log.warn("Archivo de pedidos no encontrado o no accesible: {}", rutaArchivo);
@@ -103,16 +144,22 @@ public class CargadorArchivos {
                 }
 
                 String[] partes = lineaNormalizada.split(",");
-                if (partes.length >= 6) {
+                // Sin fecha: posX,posY,cIdCliente,qq,hl → se registra a la hora de la carga
+                boolean sinFecha = partes.length == 5 && partes[0].trim().matches("[0-9]+");
+                if (sinFecha && registroSinFecha == null) {
+                    log.warn("Línea {} de pedidos sin fecha de registro: se omite", numLinea);
+                    continue;
+                }
+                if (partes.length >= 6 || sinFecha) {
                     try {
-                        String timeStr = partes[0].trim();
-                        int x = Integer.parseInt(partes[1].trim());
-                        int y = Integer.parseInt(partes[2].trim());
-                        String idCliente = partes[3].trim();
-                        int cantidad = Integer.parseInt(partes[4].trim());
-                        int horasLimite = Integer.parseInt(partes[5].trim());
+                        int d = sinFecha ? -1 : 0;   // con fecha, los campos empiezan en la posición 1
+                        int x = Integer.parseInt(partes[1 + d].trim());
+                        int y = Integer.parseInt(partes[2 + d].trim());
+                        String idCliente = partes[3 + d].trim();
+                        int cantidad = Integer.parseInt(partes[4 + d].trim());
+                        int horasLimite = Integer.parseInt(partes[5 + d].trim());
 
-                        LocalDateTime regTime = parsearFechaSimulada(timeStr, anio, mes);
+                        LocalDateTime regTime = sinFecha ? registroSinFecha : parsearFechaSimulada(partes[0].trim(), anio, mes);
                         TipoEntrega tipo = mapearTipoEntrega(horasLimite);
 
                         Cliente cliente = Cliente.builder()
@@ -122,32 +169,7 @@ public class CargadorArchivos {
                                 .build();
 
                         String baseCodigo = "PED-" + numLinea + "-" + UUID.randomUUID().toString().substring(0, 6);
-                        int restante = cantidad;
-                        int maxCapacidad = 24;
-                        int sub = 1;
-                        while (restante > 0) {
-                            int cantSub = Math.min(restante, maxCapacidad);
-                            String codFinal = baseCodigo;
-                            String codPadre = null;
-                            if (cantidad > maxCapacidad) {
-                                codFinal = baseCodigo + "-SUB" + sub;
-                                codPadre = baseCodigo;
-                            }
-                            Pedido pedido = Pedido.builder()
-                                    .codigo(codFinal)
-                                    .codigoPadre(codPadre)
-                                    .cantidadUnidades(cantSub)
-                                    .fechaHoraRegistro(regTime)
-                                    .tipoEntrega(tipo)
-                                    .plazoLimiteEntrega(regTime.plusHours(tipo.getHorasPlazo()))
-                                    .estado(EstadoPedido.REGISTRADO)
-                                    .destino(new Ubicacion(x, y))
-                                    .cliente(cliente)
-                                    .build();
-                            pedidos.add(pedido);
-                            restante -= cantSub;
-                            sub++;
-                        }
+                        pedidos.addAll(crearPedidos(baseCodigo, cliente, x, y, cantidad, tipo, regTime));
                     } catch (Exception e) {
                         log.error("Error procesando línea {} de pedidos: {}", numLinea, e.getMessage());
                     }

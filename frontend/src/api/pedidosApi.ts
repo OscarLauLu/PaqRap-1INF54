@@ -40,6 +40,26 @@ const mapearPedido = (dto: PedidoDTOBackend): PedidoRegistro => ({
   plazoLimiteEntrega: dto.plazoLimiteEntrega,
 });
 
+// Respuesta de POST /api/pedidos/subir-archivo (ResultadoCargaPedidosDTO.java)
+interface ResultadoCargaPedidosBackend {
+  registrados?: PedidoDTOBackend[];
+  registradosAhora?: number;
+  programados?: number;
+  omitidosVencidos?: number;
+  proximoProgramado?: string | null;
+  ultimoProgramado?: string | null;
+}
+
+/** Cantidades en líneas del archivo (un pedido grande dividido en partes cuenta una vez). */
+export interface ResultadoCargaPedidos {
+  registrados: PedidoRegistro[];
+  registradosAhora: number;
+  programados: number;
+  omitidosVencidos: number;
+  proximoProgramado: string | null;
+  ultimoProgramado: string | null;
+}
+
 export const pedidosApi = {
   async listar(): Promise<PedidoRegistro[]> {
     const response = await apiClient.get<PedidoDTOBackend[]>('/api/pedidos');
@@ -60,12 +80,24 @@ export const pedidosApi = {
     return mapearPedido(response.data);
   },
 
-  async subirArchivo(archivo: File): Promise<PedidoRegistro[]> {
+  /**
+   * Operación diaria: el backend registra ahora solo los pedidos que están entre su hora de registro y su
+   * plazo; los futuros entran a su hora y los vencidos se omiten (no llenan el mapa).
+   */
+  async subirArchivo(archivo: File): Promise<ResultadoCargaPedidos> {
     const formData = new FormData();
     formData.append('archivo', archivo);
-    const response = await apiClient.post<PedidoDTOBackend[]>('/api/pedidos/subir-archivo', formData, {
+    const response = await apiClient.post<ResultadoCargaPedidosBackend>('/api/pedidos/subir-archivo', formData, {
       timeout: 60000,
     });
-    return response.data.map(mapearPedido);
+    const r = response.data;
+    return {
+      registrados: (r.registrados ?? []).map(mapearPedido),
+      registradosAhora: r.registradosAhora ?? 0,
+      programados: r.programados ?? 0,
+      omitidosVencidos: r.omitidosVencidos ?? 0,
+      proximoProgramado: r.proximoProgramado ?? null,
+      ultimoProgramado: r.ultimoProgramado ?? null,
+    };
   },
 };

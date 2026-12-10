@@ -82,6 +82,27 @@ public class Ruta {
     private TramoRescate rescate;
 
     /**
+     * Punto y hora desde los que la unidad, ya en camino, giró hacia otro destino (replanificación). Mientras
+     * esa parada no se entregue, su último tramo se mide desde aquí y no desde la salida anterior.
+     */
+    @Column(name = "desvio_x")
+    private Integer desvioX;
+    @Column(name = "desvio_y")
+    private Integer desvioY;
+    private LocalDateTime desvioHora;
+
+    public Ubicacion puntoDesvio() {
+        return desvioX != null && desvioY != null ? new Ubicacion(desvioX, desvioY) : null;
+    }
+
+    /** true mientras el giro todavía explica por dónde va: no se ha entregado nada después de él. */
+    public boolean desvioVigente() {
+        if (desvioHora == null || puntoDesvio() == null) return false;
+        return paradas == null || paradas.stream().noneMatch(p -> p.isEntregada()
+                && p.getHoraEstimadaLlegada() != null && p.getHoraEstimadaLlegada().isAfter(desvioHora));
+    }
+
+    /**
      * Calcula el costo estimado multiplicando la distancia total por la tarifa del vehículo (RF-05).
      * Redondeado a dos decimales en soles.
      */

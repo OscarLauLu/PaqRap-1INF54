@@ -47,6 +47,11 @@ springdoc:
     path: /v3/api-docs
 
 logistics:
+  uploads:
+    # Carpeta donde se guardan los archivos subidos desde el frontend.
+    # Vacío = carpeta temporal del SO (se pierde al reiniciar). En docker se
+    # monta como volumen en /app/uploads (PAQRAP_UPLOADS_DIR).
+    dir: ${PAQRAP_UPLOADS_DIR:}
   config:
     critical-slack-hours: 4
     service-time-minutes: 60
@@ -86,7 +91,9 @@ spring:
   autoconfigure:
     exclude: []
   datasource:
-    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:logistics}
+    # sslmode=require: RDS es accesible desde internet; cifra la conexión (y la contraseña).
+    # Para Postgres local sin SSL (docker-compose with-db) usar DB_SSLMODE=disable.
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:logistics}?sslmode=${DB_SSLMODE:require}
     username: ${DB_USER:postgres}
     password: ${DB_PASSWORD:postgres}
     driverClassName: org.postgresql.Driver
@@ -98,3 +105,57 @@ spring:
   flyway:
     enabled: true
     locations: classpath:db/migration
+---
+# Perfil "rds": Postgres real (RDS) con el esquema generado por Hibernate desde las
+# entidades (ddl-auto: update) y seed idempotente (data-rds.sql). Es un perfil
+# INTERINO: la plataforma funciona igual que con H2 pero con datos persistentes.
+# El perfil "prod" (Flyway + validate contra docs/62) queda para cuando las
+# entidades estén remodeladas al esquema documentado.
+spring:
+  config:
+    activate:
+      on-profile: rds
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:logistics}?sslmode=${DB_SSLMODE:require}
+    username: ${DB_USER:postgres}
+    password: ${DB_PASSWORD:postgres}
+    driverClassName: org.postgresql.Driver
+  jpa:
+    database-platform: org.hibernate.dialect.PostgreSQLDialect
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+  sql:
+    init:
+      mode: always
+      data-locations: classpath:data-rds.sql
+---
+# Perfil "mysql": MySQL de la VM del equipo (BD de operación diaria). Igual que "rds":
+# esquema generado por Hibernate desde las entidades (ddl-auto: update) + seed idempotente
+# (data-mysql.sql). Flyway sigue apagado (hereda enabled:false y el exclude del bloque default).
+# Credenciales por variables de entorno (.env), nunca en el repo.
+#   DB_HOST, DB_PORT (3306), DB_NAME, DB_USER, DB_PASSWORD
+#   DB_SSL: false | true (usar true si el servidor MySQL tiene TLS habilitado)
+# Parámetros de la URL:
+#   serverTimezone=America/Lima   -> los LocalDateTime se guardan/leen sin desfase (hora de Lima)
+#   allowPublicKeyRetrieval=true  -> necesario con el plugin caching_sha2_password de MySQL 8 sin SSL
+#   rewriteBatchedStatements=true -> agrupa los INSERT en lote (mejora cargas grandes de pedidos
+#                                    sobre red; con claves IDENTITY Hibernate igual inserta uno a uno)
+spring:
+  config:
+    activate:
+      on-profile: mysql
+  datasource:
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:paqrap_operacion}?useSSL=${DB_SSL:false}&allowPublicKeyRetrieval=true&serverTimezone=America/Lima&characterEncoding=UTF-8&rewriteBatchedStatements=true
+    username: ${DB_USER:paqrap}
+    password: ${DB_PASSWORD:}
+    driverClassName: com.mysql.cj.jdbc.Driver
+  jpa:
+    database-platform: org.hibernate.dialect.MySQLDialect
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+  sql:
+    init:
+      mode: always
+      data-locations: classpath:data-mysql.sql
