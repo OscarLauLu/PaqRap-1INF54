@@ -65,8 +65,6 @@ public class MotorSimulacion {
     private final com.paqrap.logistics.planificacion.service.RegistroRescates registroRescates;
     private final com.paqrap.logistics.redvial.model.RedVial redVial;
 
-    /** Último mes cuyos bloqueos ya se cargaron en la operación diaria */
-    private java.time.YearMonth mesBloqueosCargado;
 
     /** Unidades puestas en EN_MANTENIMIENTO por el plan preventivo (para devolverlas a DISPONIBLE). */
     private final java.util.Set<String> enMantenimientoPorPlan = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -135,6 +133,13 @@ public class MotorSimulacion {
     // Último bloque de tiempo simulado en el que se planificó: evita planificar muchas veces dentro
     // del mismo minuto en tiempo real (a 1x, el minuto 0 dura 60 s y el ciclo pasa por él 120 veces)
     private LocalDateTime ultimaHoraPlanificada;
+    /** Entró un pedido: se planifica en el siguiente paso, sin esperar al próximo bloque */
+    private volatile boolean planificacionPendiente;
+
+    /** Operación diaria: pide planificar apenas se registra un pedido. */
+    public void solicitarPlanificacion() {
+        planificacionPendiente = true;
+    }
     @Getter
     private double factorBase = 1.0;
 
@@ -452,8 +457,8 @@ public class MotorSimulacion {
                 bloqueosProgramados = cola;
             }
             log.info("Operación diaria: {} bloqueos vigentes o futuros recuperados de la BD", guardadosVigentes.size());
-            mesBloqueosCargado = null;
-            cargarBloqueosOperacionHasta(java.time.YearMonth.from(inicioSim));
+            // Operación diaria: solo cuentan los bloqueos que registra el operador (Registro o archivo
+            // subido). Los archivos mensuales oficiales de datos/ no se cargan solos; las simulaciones sí.
         }
 
         // Solo entran a la simulación los pedidos registrados DESDE la fecha de inicio elegida.
@@ -559,10 +564,12 @@ public class MotorSimulacion {
         // --- Transacción 3: Planificación de rutas, una vez por bloque de tiempo simulado ---
         try {
             LocalDateTime bloqueActual = esModoOperacion()
-                    ? instanteActual.truncatedTo(ChronoUnit.MINUTES).withMinute(instanteActual.getMinute() / 5 * 5)
+                    ? instanteActual.truncatedTo(ChronoUnit.MINUTES)   // cada minuto, para quien va volviendo
                     : instanteActual.truncatedTo(ChronoUnit.HOURS);
-            if (ultimaHoraPlanificada == null || bloqueActual.isAfter(ultimaHoraPlanificada)) {
+            if (planificacionPendiente || ultimaHoraPlanificada == null || bloqueActual.isAfter(ultimaHoraPlanificada)) {
+                planificacionPendiente = false;
                 ultimaHoraPlanificada = bloqueActual;
+                refrigerios.setSalidaInmediata(esModoOperacion());
                 transactionTemplate.executeWithoutResult(status -> {
                     List<Ruta> nuevasRutas = planificador.ejecutarCicloPlanificacion(instanteActual, refrigerios);
                     for (Ruta r : nuevasRutas) {
@@ -633,10 +640,6 @@ public class MotorSimulacion {
     public void procesarEventos(LocalDateTime instante) {
         if (instante == null) return;
 
-        if (esModoOperacion()) {
-            cargarBloqueosOperacionHasta(java.time.YearMonth.from(instante));
-        }
-
         // 1. Ingreso de nuevos pedidos según hora simulada
         List<Pedido> entrantes = new ArrayList<>();
         List<Pedido> vencidos = new ArrayList<>();
@@ -688,6 +691,7 @@ public class MotorSimulacion {
                 }
                 pedidoRepository.save(p);
                 totalPedidosIngresados++;
+                planificacionPendiente = true;
             } catch (Exception e) {
                 log.warn("Error al guardar pedido {}: {}", p.getCodigo(), e.getMessage());
             }
@@ -826,6 +830,7 @@ public class MotorSimulacion {
      */
     private void aplicarMantenimiento(LocalDateTime instante) {
         if (planMantenimiento == null || instante == null) return;
+        planMantenimiento.refrescarDesdeBd();
         for (UnidadTransporte u : unidadRepository.findAll()) {
             boolean enPlan = planMantenimiento.estaEnMantenimiento(u.getCodigo(), instante);
             if (enPlan && u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE) {
@@ -839,34 +844,6 @@ public class MotorSimulacion {
                 u.setEstadoOperativo(EstadoOperativo.DISPONIBLE);
                 unidadRepository.save(u);
             }
-        }
-    }
-
-    /**
-     * Operación diaria: carga los bloqueos oficiales de cada mes pendiente hasta {@code objetivo} y los
-     * aplica a la red vial (el ACO y el camino dibujado los esquivan). Se activan y se muestran en el
-     * mapa cuando entran en vigencia (procesarEventos).
-     */
-    private void cargarBloqueosOperacionHasta(java.time.YearMonth objetivo) {
-        java.time.YearMonth mes = (mesBloqueosCargado == null) ? objetivo : mesBloqueosCargado.plusMonths(1);
-        while (!mes.isAfter(objetivo)) {
-            final java.time.YearMonth mesActual = mes;
-            DirectorioDatos.archivoBloqueos(mesActual).ifPresentOrElse(ruta -> {
-                List<Bloqueo> delMes = cargadorArchivos.cargarBloqueos(ruta);
-                synchronized (lockProgramados) {
-                    List<Bloqueo> cola = new ArrayList<>(bloqueosProgramados);
-                    // Los que ya vinieron de la BD (guardados en una corrida anterior) no se duplican
-                    java.util.Set<String> claves = new java.util.HashSet<>();
-                    cola.forEach(b -> claves.add(claveBloqueo(b)));
-                    delMes.removeIf(b -> !claves.add(claveBloqueo(b)));
-                    cola.addAll(delMes);
-                    bloqueosProgramados = cola;
-                }
-                delMes.forEach(redVial::aplicarBloqueo);
-                log.info("Operación diaria: {} bloqueos programados para {}", delMes.size(), mesActual);
-            }, () -> log.warn("Operación diaria: no hay archivo de bloqueos para {}", mesActual));
-            mesBloqueosCargado = mesActual;
-            mes = mes.plusMonths(1);
         }
     }
 
@@ -1101,7 +1078,10 @@ public class MotorSimulacion {
             else if (tipo.contains("MOTO")) costoMoto += d.costoExtra();
             else costoBici += d.costoExtra();
             String unidad = d.ruta().getUnidadTransporte().getCodigo();
-            eventos.registrar(instante, "DESVIO", "Unidad " + unidad + " en ruta se desvía para atender el pedido "
+            boolean salio = d.ruta().getFechaHoraGeneracion() == null
+                    || d.ruta().getFechaHoraGeneracion().isBefore(instante);
+            eventos.registrar(instante, "DESVIO", "Unidad " + unidad
+                    + (salio ? " en ruta se desvía" : " (aún en el almacén) cambia su ruta") + " para atender el pedido "
                     + d.pedido().getCodigo() + " (" + d.pedido().getTipoEntrega().getHorasPlazo() + " h)"
                     + (d.cedido() != null ? "; el pedido " + d.cedido().getCodigo() + " pasa a otra unidad." : "."));
         }

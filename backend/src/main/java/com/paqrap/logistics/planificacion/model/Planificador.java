@@ -140,8 +140,14 @@ public class Planificador {
 
         // Obtener flota disponible
         List<UnidadTransporte> flotaDisponible = new ArrayList<>(unidadRepository.findByDadaDeBajaFalseAndEstadoOperativo(EstadoOperativo.DISPONIBLE));
-        if (refrigerios != null) {
-            flotaDisponible.addAll(unidadRepository.findByDadaDeBajaFalseAndEstadoOperativo(EstadoOperativo.EN_REFRIGERIO));
+        // En salida inmediata, quien está comiendo no recibe pedidos: los toma una unidad libre o él al terminar
+        if (refrigerios != null && !refrigerios.isSalidaInmediata()) {
+            // Quien está comiendo y ya tiene una ruta esperándolo no recibe otra: saldrían superpuestas
+            Set<String> conRuta = rutaRepository.findAll().stream()
+                    .filter(r -> r.getEstado() != EstadoRuta.COMPLETADA && r.getUnidadTransporte() != null)
+                    .map(r -> r.getUnidadTransporte().getCodigo()).collect(Collectors.toSet());
+            unidadRepository.findByDadaDeBajaFalseAndEstadoOperativo(EstadoOperativo.EN_REFRIGERIO).stream()
+                    .filter(u -> !conRuta.contains(u.getCodigo())).forEach(flotaDisponible::add);
         }
         List<Ruta> rutasGeneradas = new ArrayList<>();
         if (flotaDisponible.isEmpty()) {
@@ -152,7 +158,15 @@ public class Planificador {
         }
 
         List<Ruta> rutasConfirmadas = new ArrayList<>();
+        Set<String> yaSalen = new HashSet<>();
         for (Ruta ruta : rutasGeneradas) {
+            // Salida inmediata: un viaje por unidad. Lo que el algoritmo encadenó para más tarde sigue pendiente,
+            // para repartirlo ya entre otras unidades libres o para la primera que regrese
+            if (refrigerios != null && refrigerios.isSalidaInmediata() && ruta.getUnidadTransporte() != null
+                    && !yaSalen.add(ruta.getUnidadTransporte().getCodigo())) {
+                continue;
+            }
+
             // Asignar almacén central por defecto o el más cercano
             Almacen origen = almacenDeSalida(ruta,
                     seleccionarAlmacenOrigen(ruta.getParadas().isEmpty() ? null : ruta.getParadas().get(0).getPedido()),
@@ -224,7 +238,7 @@ public class Planificador {
     }
 
     private java.util.function.Function<Ruta, LocalDateTime> limiteRetorno(ControlRefrigerios refrigerios) {
-        if (refrigerios == null) return null;
+        if (refrigerios == null || refrigerios.isSalidaInmediata()) return null;
         return r -> {
             LocalDateTime salida = r.getFechaHoraGeneracion();
             if (salida == null) return null;
@@ -235,7 +249,7 @@ public class Planificador {
 
     /**
      * Prioridad por plazo: cada pedido urgente toma, si llega a tiempo, el lugar de uno holgado en una unidad que
-     * ya va en ruta (o entra en una que aún no sale). Devuelve los que quedan por planificar con la flota libre,
+     * ya va en ruta. Devuelve los que quedan por planificar con la flota libre,
      * incluidos los desplazados.
      */
     private List<Pedido> desviarUrgentes(List<Pedido> ordenados, LocalDateTime instante, ControlRefrigerios refrigerios,
@@ -244,7 +258,11 @@ public class Planificador {
                 .filter(p -> p.calcularHolgura(instante).toMinutes() / 60.0 <= URGENTE_HOLGURA_H)
                 .collect(Collectors.toList());
         if (urgentes.isEmpty()) return ordenados;
-        List<Ruta> rutas = rutasEnCurso();
+        // Solo unidades que ya salieron: una que aún está en el almacén (comiendo o con su siguiente viaje) no
+        // mejora la entrega frente a otra libre que puede partir de inmediato
+        List<Ruta> rutas = rutasEnCurso().stream()
+                .filter(r -> r.getFechaHoraGeneracion() != null && r.getFechaHoraGeneracion().isBefore(instante))
+                .collect(Collectors.toList());
         if (rutas.isEmpty()) return ordenados;
         List<Pedido> restantes = new ArrayList<>(ordenados);
         List<Pedido> desplazados = new ArrayList<>();
@@ -282,6 +300,12 @@ public class Planificador {
         Set<String> ocupadas = confirmadas.stream().filter(r -> r.getUnidadTransporte() != null)
                 .map(r -> r.getUnidadTransporte().getCodigo()).collect(Collectors.toSet());
         libres.removeIf(u -> ocupadas.contains(u.getCodigo()));
+        // Sin las que están en mantenimiento o lo empiezan antes de poder volver (FAQ 19)
+        if (planMantenimiento != null) {
+            libres.removeIf(u -> planMantenimiento.estaEnMantenimiento(u.getCodigo(), instante)
+                    || planMantenimiento.mantenimientoQueIniciaEntre(u.getCodigo(), instante, instante.plusHours(12))
+                    .isPresent());
+        }
         List<Pedido> faltantes = new ArrayList<>();
         List<Almacen> almacenes = almacenRepository.findAll();
         for (Pedido p : sinAtender) {
@@ -290,7 +314,7 @@ public class Planificador {
                         LocalDateTime fin = refrigerios != null ? refrigerios.finRefrigerio(u.getCodigo()) : null;
                         return fin != null && fin.isAfter(instante) ? fin : instante;
                     },
-                    refrigerios == null ? null : (u, salida) -> com.paqrap.logistics.flota.model.VentanaRefrigerio
+                    refrigerios == null || refrigerios.isSalidaInmediata() ? null : (u, salida) -> com.paqrap.logistics.flota.model.VentanaRefrigerio
                             .limiteRetorno(salida, refrigerios.comioEnTurno(u.getCodigo(), salida)));
             for (EntregasParciales.Parte parte : partes) {
                 boolean ultima = parte.cantidad() >= p.getCantidadUnidades();

@@ -22,6 +22,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.time.LocalDate;
@@ -54,6 +56,20 @@ public class PedidoService {
     /** Ids por consulta IN al cargar clientes (Postgres admite hasta 32 767 parámetros). */
     private static final int LOTE_CLIENTES = 1000;
 
+    /** Avisa al motor cuando el pedido ya está confirmado en la BD, para que las unidades salgan de inmediato. */
+    private void planificarAlConfirmar() {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            motorSimulacion.solicitarPlanificacion();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                motorSimulacion.solicitarPlanificacion();
+            }
+        });
+    }
+
     @PersistenceContext
     private EntityManager em;
 
@@ -81,6 +97,7 @@ public class PedidoService {
         }
         List<PedidoDTO> registrados = guardarCargados(actuales, rutaArchivo).stream()
                 .map(this::mapearADTO).collect(Collectors.toList());
+        if (!actuales.isEmpty()) planificarAlConfirmar();
         // Los futuros se guardan ya en la BD como PROGRAMADO (sobreviven a un reinicio del backend) y el motor
         // los pasa a REGISTRADO a su hora de registro
         futuros.forEach(p -> p.setEstado(EstadoPedido.PROGRAMADO));
@@ -173,6 +190,7 @@ public class PedidoService {
         partes.forEach(p -> p.evaluarCriticidad(configuracionSemaforo, fechaRegistro));
         List<Pedido> guardados = pedidoRepository.saveAll(partes);
         log.info("Pedido registrado con éxito con código: {} ({} parte(s))", codigo, guardados.size());
+        planificarAlConfirmar();
 
         // Se responde con el pedido completo (código base y cantidad total), no con cada parte
         PedidoDTO respuesta = mapearADTO(guardados.get(0));
