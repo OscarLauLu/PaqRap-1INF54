@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Bodega } from '../mapa/IconosMapa';
-import type { Almacen, Pedido, RelojSimuladoData } from '../../types';
+import type { Almacen, Pedido, RelojSimuladoData, UnidadTransporte } from '../../types';
 import type { RutaApi } from '../../api/rutasApi';
 import { nivelSemaforoAlmacen, type SemaforoAlmacen } from '../../hooks/filtros';
 import { parsearFechaLocal } from '../../utils/fechaLocal';
@@ -16,6 +16,10 @@ interface ListaAlmacenesPanelProps {
   onSelectAlmacen: (codigo: string) => void;
   selectedPedidoCodigo?: string | null;
   onSelectPedido?: (codigo: string) => void;
+  /** Para contar cuántos vehículos hay ahora en cada almacén (disponibles / en refrigerio) */
+  unidades?: UnidadTransporte[];
+  /** Clic en el código de un vehículo: lo resalta en el mapa */
+  onSelectUnidad?: (codigo: string) => void;
 }
 
 const datosAlmacen = (a: Almacen) => {
@@ -36,6 +40,110 @@ const SEMAFORO_CONFIG: Record<
 
 type PestañaAlmacen = 'transito' | 'proximas4h' | 'ultimas4h';
 
+/** "2026-09-01T08:30:00" → "08:30" (la hora tal como la manda el simulador) */
+const horaCorta = (iso?: string | null) => (iso && iso.length >= 16 ? iso.slice(11, 16) : '');
+
+/** Datos de la ruta que lleva un pedido: de qué almacén sale, quién lo lleva y a qué horas */
+interface InfoRuta {
+  almacenCodigo: string;
+  unidadCodigo: string;
+  salidaMs: number | null;
+  llegadaMs: number | null;
+  salidaTxt: string;
+  llegadaTxt: string;
+}
+
+/** Código de vehículo clicable (resalta la unidad en el mapa) */
+const ChipUnidad: React.FC<{ codigo: string; onSelectUnidad?: (codigo: string) => void }> = ({ codigo, onSelectUnidad }) => {
+  if (!onSelectUnidad) return <span className="font-bold text-(--color-ink-900)">{codigo}</span>;
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      onClick={(e) => {
+        e.stopPropagation();
+        onSelectUnidad(codigo);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.stopPropagation();
+          onSelectUnidad(codigo);
+        }
+      }}
+      title={`Clic para resaltar ${codigo} en el mapa`}
+      className="font-bold text-(--color-ink-900) underline decoration-dotted underline-offset-2 cursor-pointer hover:text-(--color-brand-500)"
+    >
+      {codigo}
+    </span>
+  );
+};
+
+type Variante = 'transito' | 'proximas' | 'ultimas';
+
+/** Fila de un envío dentro de las ventanas "En camino", "Próx. 4h" y "Últ. 4h" */
+const FilaEnvio: React.FC<{
+  p: Pedido;
+  info?: InfoRuta;
+  variante: Variante;
+  seleccionado: boolean;
+  onSelectPedido?: (codigo: string) => void;
+  onSelectUnidad?: (codigo: string) => void;
+}> = ({ p, info, variante, seleccionado, onSelectPedido, onSelectUnidad }) => {
+  const claseCantidad =
+    variante === 'transito' ? 'text-(--color-brand-500)' : variante === 'proximas' ? 'text-amber-600' : 'text-green-700';
+  const seleccionar = () => onSelectPedido?.(p.codigo);
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={(e) => {
+        e.stopPropagation();
+        seleccionar();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.stopPropagation();
+          seleccionar();
+        }
+      }}
+      title={variante === 'ultimas' ? 'Clic para ubicar este pedido en el mapa' : 'Clic para resaltar este pedido en el mapa'}
+      className={`w-full px-2 py-1 rounded border cursor-pointer transition-colors ${
+        seleccionado
+          ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
+          : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
+      }`}
+    >
+      <div className="flex justify-between items-center">
+        <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
+        {variante === 'transito' && <span className="text-gray-500 text-[10px]">({p.destino.posX},{p.destino.posY})</span>}
+        {variante === 'proximas' && <span className="text-gray-500 text-[10px]">Por salir</span>}
+        {variante === 'ultimas' && <span className="text-green-700 text-[10px] font-semibold">Entregado</span>}
+        <span className={`font-semibold ${claseCantidad}`}>{p.cantidad} u</span>
+      </div>
+
+      {/* Quién lo lleva y cuándo */}
+      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[10px] text-gray-500">
+        {info ? (
+          <>
+            <ChipUnidad codigo={info.unidadCodigo} onSelectUnidad={onSelectUnidad} />
+            {variante === 'transito' && (
+              <span>
+                {info.salidaTxt && <>salió {info.salidaTxt}</>}
+                {info.llegadaTxt && <> · llega {info.llegadaTxt}</>}
+              </span>
+            )}
+            {variante === 'proximas' && info.salidaTxt && <span>sale {info.salidaTxt}</span>}
+            {variante === 'ultimas' && info.llegadaTxt && <span>entregado ~{info.llegadaTxt}</span>}
+          </>
+        ) : variante === 'proximas' ? (
+          <span className="font-bold text-red-600">sin vehículo asignado</span>
+        ) : null}
+      </div>
+    </div>
+  );
+};
+
 export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
   almacenes,
   pedidos,
@@ -46,6 +154,8 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
   onSelectAlmacen,
   selectedPedidoCodigo = null,
   onSelectPedido,
+  unidades = [],
+  onSelectUnidad,
 }) => {
   const [expandido, setExpandido] = useState<string | null>(null);
   const [pestana, setPestana] = useState<Record<string, PestañaAlmacen>>({});
@@ -59,7 +169,7 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
 
   // Agrupa envíos por almacén usando el origen real de la ruta (almacenOrigenCodigo)
   // y filtra con el reloj simulado: en camino (E20), por salir en las próx. 4h (E21) y entregados en las últimas 4h (E22).
-  const pedidosPorAlmacen = useMemo(() => {
+  const agrupado = useMemo(() => {
     const mapa = new Map<
       string,
       { enTransito: Pedido[]; proximas4h: Pedido[]; ultimas4h: Pedido[] }
@@ -69,12 +179,7 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
       mapa.set(alm.codigo, { enTransito: [], proximas4h: [], ultimas4h: [] });
     });
 
-    if (almacenes.length === 0) return mapa;
-
-    const infoRutaPorPedido = new Map<
-      string,
-      { almacenCodigo: string; salidaMs: number | null; llegadaMs: number | null }
-    >();
+    const infoRutaPorPedido = new Map<string, InfoRuta>();
     rutas.forEach((r) => {
       if (!r.almacenOrigenCodigo) return;
       const salidaMs = parsearFechaLocal(r.fechaHoraGeneracion);
@@ -85,12 +190,17 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
         if (!prev || (salidaMs ?? 0) >= (prev.salidaMs ?? 0)) {
           infoRutaPorPedido.set(par.codigoPedido, {
             almacenCodigo: r.almacenOrigenCodigo!,
+            unidadCodigo: r.unidadCodigo,
             salidaMs,
             llegadaMs,
+            salidaTxt: horaCorta(r.fechaHoraGeneracion),
+            llegadaTxt: horaCorta(par.horaEstimadaLlegada),
           });
         }
       });
     });
+
+    if (almacenes.length === 0) return { mapa, infoRutaPorPedido };
 
     const ahoraMs = parsearFechaLocal(reloj?.instanteActual);
     const CUATRO_HORAS_MS = 4 * 60 * 60 * 1000;
@@ -141,8 +251,11 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
       }
     });
 
-    return mapa;
+    return { mapa, infoRutaPorPedido };
   }, [almacenes, pedidos, rutas, reloj?.instanteActual]);
+
+  const pedidosPorAlmacen = agrupado.mapa;
+  const infoRutaPorPedido = agrupado.infoRutaPorPedido;
 
   const almacenesVisibles = useMemo(
     () =>
@@ -178,6 +291,23 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
           const paqTransito = detalle.enTransito.reduce((s, p) => s + (p.cantidad || 0), 0);
           const paqProx = detalle.proximas4h.reduce((s, p) => s + (p.cantidad || 0), 0);
           const paqUlt = detalle.ultimas4h.reduce((s, p) => s + (p.cantidad || 0), 0);
+
+          // Resumen que se ve sin abrir el almacén: qué sale de aquí y qué le falta vehículo
+          const sinVehiculo = detalle.proximas4h.filter((p) => !infoRutaPorPedido.has(p.codigo)).length;
+          const proximaSalida = detalle.proximas4h
+            .map((p) => infoRutaPorPedido.get(p.codigo))
+            .filter((i): i is InfoRuta => !!i && i.salidaMs !== null)
+            .sort((a, b) => (a.salidaMs as number) - (b.salidaMs as number))[0];
+
+          // Vehículos que están ahora en este almacén (misma esquina)
+          const aqui = unidades.filter(
+            (u) =>
+              u.ubicacionActual &&
+              u.ubicacionActual.posX === alm.ubicacion.posX &&
+              u.ubicacionActual.posY === alm.ubicacion.posY,
+          );
+          const dispAqui = aqui.filter((u) => u.estadoOperativo === 'DISPONIBLE').length;
+          const refrigAqui = aqui.filter((u) => u.estadoOperativo === 'EN_REFRIGERIO').length;
 
           return (
             <div
@@ -234,6 +364,25 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                     <span className="text-[10px] font-bold text-gray-700 shrink-0">
                       {isCentral ? 'Recarga diaria' : `${stock} / ${cap} u`}
                     </span>
+                  </div>
+
+                  {/* Resumen: qué sale de este almacén y con qué vehículos cuenta */}
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-gray-500">
+                    <span>En camino <b className="text-(--color-ink-900)">{detalle.enTransito.length}</b> ({paqTransito}u)</span>
+                    <span>· Por salir <b className="text-(--color-ink-900)">{detalle.proximas4h.length}</b> ({paqProx}u)</span>
+                    {sinVehiculo > 0 && <span className="font-bold text-red-600">· {sinVehiculo} sin vehículo</span>}
+                    {proximaSalida && (
+                      <span>
+                        · Próx. salida <b className="text-(--color-ink-900)">{proximaSalida.salidaTxt}</b> (
+                        <ChipUnidad codigo={proximaSalida.unidadCodigo} onSelectUnidad={onSelectUnidad} />)
+                      </span>
+                    )}
+                    {unidades.length > 0 && (
+                      <span>
+                        · Aquí: <b className="text-(--color-ink-900)">{dispAqui}</b> disp.
+                        {refrigAqui > 0 && <> · <b className="text-sky-700">{refrigAqui}</b> refrig.</>}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -295,34 +444,22 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                   </div>
 
                   {/* Contenido de la sub-pestaña */}
-                  <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                  <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
                     {subPestana === 'transito' && (
                       detalle.enTransito.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">No hay pedidos en tránsito ahora.</p>
                       ) : (
-                        detalle.enTransito.map((p) => {
-                          const esPedSel = selectedPedidoCodigo === p.codigo;
-                          return (
-                            <button
-                              key={p.codigo}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectPedido?.(p.codigo);
-                              }}
-                              title="Clic para resaltar este pedido en el mapa"
-                              className={`w-full flex justify-between items-center px-2 py-1 rounded border cursor-pointer transition-colors ${
-                                esPedSel
-                                  ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
-                                  : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
-                              }`}
-                            >
-                              <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
-                              <span className="text-gray-500 text-[10px]">({p.destino.posX},{p.destino.posY})</span>
-                              <span className="font-semibold text-(--color-brand-500)">{p.cantidad} u</span>
-                            </button>
-                          );
-                        })
+                        detalle.enTransito.map((p) => (
+                          <FilaEnvio
+                            key={p.codigo}
+                            p={p}
+                            info={infoRutaPorPedido.get(p.codigo)}
+                            variante="transito"
+                            seleccionado={selectedPedidoCodigo === p.codigo}
+                            onSelectPedido={onSelectPedido}
+                            onSelectUnidad={onSelectUnidad}
+                          />
+                        ))
                       )
                     )}
 
@@ -330,29 +467,17 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                       detalle.proximas4h.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">Sin despachos programados en las próx. 4h.</p>
                       ) : (
-                        detalle.proximas4h.map((p) => {
-                          const esPedSel = selectedPedidoCodigo === p.codigo;
-                          return (
-                            <button
-                              key={p.codigo}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectPedido?.(p.codigo);
-                              }}
-                              title="Clic para resaltar este pedido en el mapa"
-                              className={`w-full flex justify-between items-center px-2 py-1 rounded border cursor-pointer transition-colors ${
-                                esPedSel
-                                  ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
-                                  : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
-                              }`}
-                            >
-                              <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
-                              <span className="text-gray-500 text-[10px]">Por salir</span>
-                              <span className="font-semibold text-amber-600">{p.cantidad} u</span>
-                            </button>
-                          );
-                        })
+                        detalle.proximas4h.map((p) => (
+                          <FilaEnvio
+                            key={p.codigo}
+                            p={p}
+                            info={infoRutaPorPedido.get(p.codigo)}
+                            variante="proximas"
+                            seleccionado={selectedPedidoCodigo === p.codigo}
+                            onSelectPedido={onSelectPedido}
+                            onSelectUnidad={onSelectUnidad}
+                          />
+                        ))
                       )
                     )}
 
@@ -360,29 +485,17 @@ export const ListaAlmacenesPanel: React.FC<ListaAlmacenesPanelProps> = ({
                       detalle.ultimas4h.length === 0 ? (
                         <p className="text-gray-400 italic text-center py-2 text-[11px]">Sin entregas registradas en las últimas 4h.</p>
                       ) : (
-                        detalle.ultimas4h.map((p) => {
-                          const esPedSel = selectedPedidoCodigo === p.codigo;
-                          return (
-                            <button
-                              key={p.codigo}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectPedido?.(p.codigo);
-                              }}
-                              title="Clic para ubicar este pedido en el mapa"
-                              className={`w-full flex justify-between items-center px-2 py-1 rounded border cursor-pointer transition-colors ${
-                                esPedSel
-                                  ? 'border-(--color-brand-500) bg-(--color-brand-50) ring-1 ring-(--color-brand-500)'
-                                  : 'bg-white border-gray-200 hover:border-(--color-brand-500)/50 hover:bg-gray-50'
-                              }`}
-                            >
-                              <span className="font-bold text-(--color-ink-900)">{p.codigo}</span>
-                              <span className="text-green-700 text-[10px] font-semibold">Entregado</span>
-                              <span className="font-semibold text-green-700">{p.cantidad} u</span>
-                            </button>
-                          );
-                        })
+                        detalle.ultimas4h.map((p) => (
+                          <FilaEnvio
+                            key={p.codigo}
+                            p={p}
+                            info={infoRutaPorPedido.get(p.codigo)}
+                            variante="ultimas"
+                            seleccionado={selectedPedidoCodigo === p.codigo}
+                            onSelectPedido={onSelectPedido}
+                            onSelectUnidad={onSelectUnidad}
+                          />
+                        ))
                       )
                     )}
                   </div>
