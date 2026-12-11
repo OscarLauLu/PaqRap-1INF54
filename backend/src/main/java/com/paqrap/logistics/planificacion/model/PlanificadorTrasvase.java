@@ -6,6 +6,8 @@ import com.paqrap.logistics.flota.model.Averia;
 import com.paqrap.logistics.flota.model.EstadoOperativo;
 import com.paqrap.logistics.flota.model.UnidadTransporte;
 import com.paqrap.logistics.pedidos.model.EstadoPedido;
+import com.paqrap.logistics.pedidos.model.Pedido;
+import com.paqrap.logistics.pedidos.model.TipoEntrega;
 import com.paqrap.logistics.redvial.model.Ubicacion;
 
 import java.time.Duration;
@@ -40,8 +42,10 @@ import java.util.Map;
  */
 public final class PlanificadorTrasvase {
 
-    /** Umbral mínimo de holgura (horas) para que una unidad en ruta pueda dejar su carga en un almacén e ir al rescate. */
-    public static final long HOLGURA_ALTA_HORAS = 36;
+    /** Holgura mínima restante (h) para considerar seguro devolver un pedido REGULAR_36H al almacén. */
+    public static final long HOLGURA_MIN_DESCARGA_HORAS = 12;
+    /** Umbral de holgura restante (h) para pedidos sin TipoEntrega explícito (pruebas). */
+    public static final long HOLGURA_ALTA_HORAS = 24;
 
     private PlanificadorTrasvase() {
     }
@@ -152,12 +156,9 @@ public final class PlanificadorTrasvase {
                     propias, punto, instante, c.llegada(), c.fin(), c.km(), rescatadas, cargaRescatada, almacenes, codigoRuta);
         }
 
-        // 3. Respaldo por alta holgura (>= 36 h): solo se llega aquí si ningún vehículo libre/vacío (paso 1)
-        //    ni ningún vehículo en ruta con espacio libre suficiente (paso 2) pudo rescatar la avería.
-        LocalDateTime corteAltaHolgura = instante.plusHours(HOLGURA_ALTA_HORAS);
-        boolean averiadaTieneUrgentes = pendientes.stream().anyMatch(p ->
-                p.getPedido().getPlazoLimiteEntrega() != null
-                        && p.getPedido().getPlazoLimiteEntrega().isBefore(corteAltaHolgura));
+        // 3. Respaldo por alta holgura (REGULAR_36H / >= 24 h): solo se llega aquí si ningún vehículo libre/vacío
+        //    (paso 1) ni ningún vehículo en ruta con espacio libre suficiente (paso 2) pudo rescatar la avería.
+        boolean averiadaTieneUrgentes = pendientes.stream().anyMatch(p -> esUrgente(p.getPedido(), instante));
         if (!averiadaTieneUrgentes || almacenes == null || almacenes.isEmpty()) return null;
 
         List<Candidata> conDescarga = new ArrayList<>();
@@ -167,7 +168,7 @@ public final class PlanificadorTrasvase {
             Ruta rutaActual = enCurso.get(u.getCodigo());
             if (rutaActual == null || rutaActual.getRescate() != null) continue;
             int cargaActual = rutaActual.cargaPendiente();
-            if (cargaActual <= 0 || !todosConAltaHolgura(rutaActual, corteAltaHolgura)) continue;
+            if (cargaActual <= 0 || !todosConAltaHolgura(rutaActual, instante)) continue;
 
             Almacen alm = almacenParaDescarga(u.getUbicacionActual(), cargaActual, almacenes);
             if (alm == null || alm.getUbicacion() == null) continue;
@@ -238,14 +239,31 @@ public final class PlanificadorTrasvase {
         return rescatadas;
     }
 
-    /** true si todas las paradas pendientes de la ruta tienen plazo >= corte (alta holgura). */
-    private static boolean todosConAltaHolgura(Ruta ruta, LocalDateTime corteAltaHolgura) {
+    /**
+     * true si el pedido es de alta holgura: entrega regular (36 h) con al menos 12 h restantes,
+     * o cualquier pedido con al menos 24 h de holgura restante.
+     */
+    private static boolean esAltaHolgura(Pedido p, LocalDateTime instante) {
+        if (p == null || p.getPlazoLimiteEntrega() == null) return false;
+        if (p.getPlazoLimiteEntrega().isBefore(instante.plusHours(HOLGURA_MIN_DESCARGA_HORAS))) return false;
+        if (p.getTipoEntrega() == TipoEntrega.REGULAR_36H) return true;
+        return !p.getPlazoLimiteEntrega().isBefore(instante.plusHours(HOLGURA_ALTA_HORAS));
+    }
+
+    /** true si el pedido de la unidad averiada es priorizado (< 36 h) o tiene menos de 24 h de holgura. */
+    private static boolean esUrgente(Pedido p, LocalDateTime instante) {
+        if (p == null || p.getPlazoLimiteEntrega() == null) return false;
+        if (p.getTipoEntrega() != null && p.getTipoEntrega().esPriorizada()) return true;
+        return p.getPlazoLimiteEntrega().isBefore(instante.plusHours(HOLGURA_ALTA_HORAS));
+    }
+
+    /** true si todas las paradas pendientes de la ruta son de alta holgura. */
+    private static boolean todosConAltaHolgura(Ruta ruta, LocalDateTime instante) {
         boolean hayPendientes = false;
         for (ParadaRuta p : ruta.getParadas()) {
             if (p.isEntregada()) continue;
             hayPendientes = true;
-            if (p.getPedido() == null || p.getPedido().getPlazoLimiteEntrega() == null) return false;
-            if (p.getPedido().getPlazoLimiteEntrega().isBefore(corteAltaHolgura)) return false;
+            if (!esAltaHolgura(p.getPedido(), instante)) return false;
         }
         return hayPendientes;
     }

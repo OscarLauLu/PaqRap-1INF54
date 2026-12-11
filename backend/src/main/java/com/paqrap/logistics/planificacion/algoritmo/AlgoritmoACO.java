@@ -295,9 +295,13 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                 }
             }
 
-            // 2. ORDENAR POR CERCANÍA MANHATTAN (Cálculo ultrarrápido O(1))
+            // 2. ORDENAR POR URGENCIA (ROJO < ÁMBAR < PRIORIZADA < VERDE) Y LUEGO CERCANÍA MANHATTAN
             final Nodo currFinal = current;
+            final LocalDateTime ahoraEval = tiempo;
             posibles.sort((o1, o2) -> {
+                int g1 = grupoUrgencia(o1, ahoraEval);
+                int g2 = grupoUrgencia(o2, ahoraEval);
+                if (g1 != g2) return Integer.compare(g1, g2);
                 Ubicacion d1 = o1.getDestino() != null ? o1.getDestino() : new Ubicacion(27, 14);
                 Ubicacion d2 = o2.getDestino() != null ? o2.getDestino() : new Ubicacion(27, 14);
                 int dist1 = Math.abs(currFinal.getX() - d1.getPosX()) + Math.abs(currFinal.getY() - d1.getPosY());
@@ -348,6 +352,16 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
 
 
             if (candidatos.isEmpty()) break;
+
+            // Prioridad estricta por criticidad: si existen candidatos más urgentes (p. ej. ROJO frente a VERDE),
+            // solo se eligen entre los del nivel más urgente para nunca entregar un verde antes que un rojo.
+            int mejorGrupo = Integer.MAX_VALUE;
+            for (Pedido c : candidatos) {
+                int g = grupoUrgencia(c, ahoraEval);
+                if (g < mejorGrupo) mejorGrupo = g;
+            }
+            final int grupoObjetivo = mejorGrupo;
+            candidatos.removeIf(c -> grupoUrgencia(c, ahoraEval) > grupoObjetivo);
 
             Pedido elegido = seleccionarSiguientePedido(current, costoKm, candidatos, distancias, llegadas, red);
             double d = distancias.get(elegido);
@@ -454,9 +468,29 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                  .merge(b.getClave(), config.getTau0() + delta, (oldVal, newVal) -> oldVal + delta);
     }
 
+    /**
+     * Nivel de urgencia de un pedido para ordenar candidatos y evitar entregar verdes antes que rojos:
+     * 0 = crítico (<= 4 h), 1 = urgente (<= 12 h), 2 = priorizado (<= 18 h), 3 = holgado (> 18 h / 36 h).
+     */
+    private static int grupoUrgencia(Pedido o, LocalDateTime referencia) {
+        if (o == null || o.getPlazoLimiteEntrega() == null || referencia == null) return 3;
+        long min = Duration.between(referencia, o.getPlazoLimiteEntrega()).toMinutes();
+        if (min <= 4 * 60L) return 0;
+        if (min <= 12 * 60L) return 1;
+        if (min <= 18 * 60L) return 2;
+        return 3;
+    }
+
     private boolean esMejor(Hormiga candidata, Hormiga actual) {
         if (candidata == null) return false;
         if (actual == null) return true;
+        long urgCand = candidata.getPedidosAtendidos().stream()
+                .filter(p -> p.getTipoEntrega() != null && p.getTipoEntrega().esPriorizada()).count();
+        long urgAct = actual.getPedidosAtendidos().stream()
+                .filter(p -> p.getTipoEntrega() != null && p.getTipoEntrega().esPriorizada()).count();
+        if (urgCand != urgAct) {
+            return urgCand > urgAct;
+        }
         if (candidata.getPedidosAtendidos().size() != actual.getPedidosAtendidos().size()) {
             return candidata.getPedidosAtendidos().size() > actual.getPedidosAtendidos().size();
         }

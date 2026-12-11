@@ -381,7 +381,59 @@ public class Planificador {
         log.info("Desvío: {} pedidos sin atender, {} rutas en curso admiten cambios", sinAtender.size(), rutas.size());
         if (rutas.isEmpty()) return;
         for (Pedido p : sinAtender) {
-            aplicarDesvio(p, rutas, instante, refrigerios, Double.MAX_VALUE, em != null, desvios);
+            if (!aplicarDesvio(p, rutas, instante, refrigerios, Double.MAX_VALUE, em != null, desvios)) {
+                desviarEnParciales(p, rutas, instante, refrigerios, desvios);
+            }
+        }
+    }
+
+    /**
+     * Si un pedido urgente grande (p. ej. 24 u rojo) no cabe entero en ninguna unidad en ruta porque los autos
+     * ya llevan rojos pero quedan motos (8 u) o bicicletas (4 u) llevando verdes (36 h), lo divide en partes
+     * del tamaño de los pedidos holgados en ruta para que esas unidades se desvíen a atenderlo de inmediato.
+     */
+    private void desviarEnParciales(Pedido p, List<Ruta> rutas, LocalDateTime instante, ControlRefrigerios refrigerios,
+                                    List<DesvioRutas.Desvio> desvios) {
+        if (em == null || p == null || p.getEstado() != EstadoPedido.REGISTRADO || p.getCantidadUnidades() <= 1) return;
+        if (p.getPlazoLimiteEntrega() == null || p.calcularHolgura(instante).toMinutes() / 60.0 > URGENTE_HOLGURA_H) return;
+
+        java.util.function.Function<Ruta, LocalDateTime> limite = limiteRetorno(refrigerios);
+        while (p.getEstado() == EstadoPedido.REGISTRADO && p.getCantidadUnidades() > 0) {
+            if (aplicarDesvio(p, rutas, instante, refrigerios, Double.MAX_VALUE, true, desvios)) {
+                break;
+            }
+            // Tamaños distintos de pedidos holgados cedibles menores al saldo de p, de mayor a menor
+            int saldo = p.getCantidadUnidades();
+            List<Integer> tamanios = rutas.stream()
+                    .filter(DesvioRutas::admiteDesvio)
+                    .flatMap(r -> r.getParadas().stream())
+                    .filter(par -> !par.isEntregada() && par.getPedido() != null)
+                    .map(par -> par.getPedido().getCantidadUnidades())
+                    .filter(q -> q > 0 && q < saldo)
+                    .distinct()
+                    .sorted(Comparator.reverseOrder())
+                    .collect(Collectors.toList());
+
+            boolean progreso = false;
+            for (int tam : tamanios) {
+                Pedido sonda = Pedido.builder()
+                        .codigo(p.getCodigo())
+                        .cantidadUnidades(tam)
+                        .fechaHoraRegistro(p.getFechaHoraRegistro())
+                        .plazoLimiteEntrega(p.getPlazoLimiteEntrega())
+                        .tipoEntrega(p.getTipoEntrega())
+                        .destino(p.getDestino())
+                        .build();
+                DesvioRutas.Desvio d = DesvioRutas.mejorDesvio(sonda, rutas, redVial, instante, Double.MAX_VALUE, true, limite);
+                if (d != null) {
+                    Pedido parte = separarParte(p, tam);
+                    if (aplicarDesvio(parte, List.of(d.ruta()), instante, refrigerios, Double.MAX_VALUE, true, desvios)) {
+                        progreso = true;
+                        break;
+                    }
+                }
+            }
+            if (!progreso) break;
         }
     }
 

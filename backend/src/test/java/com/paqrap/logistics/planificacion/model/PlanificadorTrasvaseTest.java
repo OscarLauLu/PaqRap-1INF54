@@ -9,6 +9,7 @@ import com.paqrap.logistics.flota.model.TipoVehiculo;
 import com.paqrap.logistics.flota.model.UnidadTransporte;
 import com.paqrap.logistics.pedidos.model.EstadoPedido;
 import com.paqrap.logistics.pedidos.model.Pedido;
+import com.paqrap.logistics.pedidos.model.TipoEntrega;
 import com.paqrap.logistics.redvial.model.Ubicacion;
 import com.paqrap.logistics.simulacion.model.AtencionAverias;
 import com.paqrap.logistics.simulacion.model.SimulacionSession;
@@ -172,9 +173,10 @@ class PlanificadorTrasvaseTest {
 
     @Test
     void siTodosLosDemasEstanLlenosUnaConAltaHolgura36hDejaSuCargaEnAlmacenYRescata() {
-        // TA05 está EN_RUTA LLENO (24/24) en (32,14) llevando un pedido con 40 h de holgura (>= 36 h)
+        // TA05 está EN_RUTA LLENO (24/24) en (32,14) llevando un pedido REGULAR_36H (ya pasaron 15 min -> 35h45m restantes)
         UnidadTransporte ta05 = unidad("TA05", AUTO, EstadoOperativo.EN_RUTA, 32, 14);
-        ParadaRuta paradaHolgada = parada("PED-HOLG", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(40));
+        ParadaRuta paradaHolgada = parada("PED-HOLG", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(35).plusMinutes(45));
+        paradaHolgada.getPedido().setTipoEntrega(TipoEntrega.REGULAR_36H);
         Ruta rutaTa05 = Ruta.builder().id(3L).codigo("R3").unidadTransporte(ta05).fechaHoraGeneracion(DIA.withHour(9))
                 .estado(EstadoRuta.EN_EJECUCION).paradas(new ArrayList<>(List.of(paradaHolgada))).build();
         flota.add(ta05);
@@ -252,7 +254,8 @@ class PlanificadorTrasvaseTest {
     @Test
     void unidadConHolguraMenorA36HorasNoDejaSuCargaParaRescatar() {
         UnidadTransporte ta05 = unidad("TA05", AUTO, EstadoOperativo.EN_RUTA, 32, 14);
-        ParadaRuta paradaNoHolgada = parada("PED-20H", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(20));
+        ParadaRuta paradaNoHolgada = parada("PED-18H", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(18));
+        paradaNoHolgada.getPedido().setTipoEntrega(TipoEntrega.PRIORIZADA_18H);
         Ruta rutaTa05 = Ruta.builder().id(3L).codigo("R3").unidadTransporte(ta05).fechaHoraGeneracion(DIA.withHour(9))
                 .estado(EstadoRuta.EN_EJECUCION).paradas(new ArrayList<>(List.of(paradaNoHolgada))).build();
         flota.add(ta05);
