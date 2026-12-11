@@ -18,6 +18,7 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 /**
  * Rescate de la carga de una unidad averiada mediante un trasvase (diagrama de clases: Trasvase,
@@ -50,27 +51,39 @@ public final class PlanificadorTrasvase {
     private PlanificadorTrasvase() {
     }
 
-    /** Sobrecarga conveniente sin captura de paradas liberadas (usada por pruebas y sesiones en memoria). */
+    /** Sobrecarga conveniente sin captura de paradas liberadas ni división parcial (pruebas heredadas). */
     public static Ruta planificar(Averia a, Ruta rutaAveriada, Collection<UnidadTransporte> flota,
                                   Map<String, Ruta> enCurso, LocalDateTime instante,
                                   Collection<? extends Almacen> almacenes, String codigoRuta) {
-        return planificar(a, rutaAveriada, flota, enCurso, instante, almacenes, codigoRuta, null);
+        return planificar(a, rutaAveriada, flota, enCurso, instante, almacenes, codigoRuta, null, null);
+    }
+
+    /** Sobrecarga sin división parcial (compatibilidad con llamadas de 8 argumentos). */
+    public static Ruta planificar(Averia a, Ruta rutaAveriada, Collection<UnidadTransporte> flota,
+                                  Map<String, Ruta> enCurso, LocalDateTime instante,
+                                  Collection<? extends Almacen> almacenes, String codigoRuta,
+                                  List<ParadaRuta> paradasLiberadas) {
+        return planificar(a, rutaAveriada, flota, enCurso, instante, almacenes, codigoRuta, paradasLiberadas, null);
     }
 
     /**
      * Arma la ruta de rescate para la avería, o devuelve null si hoy no hace falta o no hay quién llegue a
      * tiempo. Si la arma, mueve las paradas rescatadas desde la ruta averiada a la nueva ruta. Si recurre a
-     * una unidad con carga de alta holgura (&ge; 36 h), agrega sus paradas liberadas a {@code paradasLiberadas}.
+     * una unidad con carga de alta holgura (REGULAR_36H / &ge; 24 h), agrega sus paradas liberadas a
+     * {@code paradasLiberadas}. Si ninguna unidad puede llevar un pedido entero y se pasa {@code dividirPedido},
+     * separa una parte del pedido más urgente del tamaño que quepa en una moto/bicicleta.
      *
      * @param rutaAveriada     ruta en curso de la unidad averiada
      * @param enCurso          ruta en curso de cada unidad (para saber quién está regresando o con alta holgura)
      * @param codigoRuta       código para la nueva ruta
      * @param paradasLiberadas lista opcional donde se registran las paradas devueltas al almacén (para borrar en BD)
+     * @param dividirPedido    función opcional {@code (pedidoOriginal, cantidad) -> pedidoPartePersistido} para rescate parcial
      */
     public static Ruta planificar(Averia a, Ruta rutaAveriada, Collection<UnidadTransporte> flota,
                                   Map<String, Ruta> enCurso, LocalDateTime instante,
                                   Collection<? extends Almacen> almacenes, String codigoRuta,
-                                  List<ParadaRuta> paradasLiberadas) {
+                                  List<ParadaRuta> paradasLiberadas,
+                                  BiFunction<Pedido, Integer, Pedido> dividirPedido) {
         if (a == null || a.isResuelta() || a.getUnidad() == null || rutaAveriada == null || instante == null) return null;
         UnidadTransporte averiada = a.getUnidad();
         Ubicacion punto = a.getUbicacionFalla() != null ? a.getUbicacionFalla() : averiada.getUbicacionActual();
@@ -120,6 +133,16 @@ public final class PlanificadorTrasvase {
             return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), null, null, 0, 0,
                     List.of(), punto, instante, c.llegada(), c.fin(), c.km(), rescatadas, carga, almacenes, codigoRuta);
         }
+        if (dividirPedido != null) {
+            for (Candidata c : candidatas) {
+                int cap = c.u().getTipo().getCapacidadMaxima();
+                ParadaRuta parcial = crearParadaParcialSiCumple(pendientes, cap, punto, c.fin(), c.u(), dividirPedido);
+                if (parcial == null) continue;
+                int carga = parcial.getPedido().getCantidadUnidades();
+                return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), null, null, 0, 0,
+                        List.of(), punto, instante, c.llegada(), c.fin(), c.km(), List.of(parcial), carga, almacenes, codigoRuta);
+            }
+        }
 
         // 2. Respaldo con espacio libre: unidades EN_RUTA que NO están llenas y pueden llevar al menos un pedido
         //    de la averiada en su espacio restante sin soltar su propia carga (ni atrasar sus propias entregas).
@@ -154,6 +177,22 @@ public final class PlanificadorTrasvase {
             int cargaRescatada = rescatadas.stream().mapToInt(p -> p.getPedido().getCantidadUnidades()).sum();
             return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), null, null, 0, c.cargaDescargada(),
                     propias, punto, instante, c.llegada(), c.fin(), c.km(), rescatadas, cargaRescatada, almacenes, codigoRuta);
+        }
+        if (dividirPedido != null) {
+            for (Candidata c : conEspacio) {
+                int espacioLibre = c.u().getTipo().getCapacidadMaxima() - c.cargaDescargada();
+                if (!puedeEntregarParcialEnPlazo(pendientes, espacioLibre, punto, c.fin(), c.u())) continue;
+                List<ParadaRuta> propias = c.rutaAnterior().getParadas().stream()
+                        .filter(p -> !p.isEntregada() && p.getPedido() != null)
+                        .toList();
+                // Simular con la parada original (mismo destino) antes de dividir el pedido
+                if (!propiasCumplenPlazo(propias, List.of(pendientes.get(0)), punto, c.fin(), c.u())) continue;
+                ParadaRuta parcial = crearParadaParcialSiCumple(pendientes, espacioLibre, punto, c.fin(), c.u(), dividirPedido);
+                if (parcial == null) continue;
+                int cargaRescatada = parcial.getPedido().getCantidadUnidades();
+                return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), null, null, 0, c.cargaDescargada(),
+                        propias, punto, instante, c.llegada(), c.fin(), c.km(), List.of(parcial), cargaRescatada, almacenes, codigoRuta);
+            }
         }
 
         // 3. Respaldo por alta holgura (REGULAR_36H / >= 24 h): solo se llega aquí si ningún vehículo libre/vacío
@@ -196,7 +235,52 @@ public final class PlanificadorTrasvase {
                     c.llegadaDescarga(), c.cargaDescargada(), 0, List.of(), punto, instante, c.llegada(), c.fin(),
                     c.km(), rescatadas, carga, almacenes, codigoRuta);
         }
+        if (dividirPedido != null) {
+            for (Candidata c : conDescarga) {
+                int cap = c.u().getTipo().getCapacidadMaxima();
+                ParadaRuta parcial = crearParadaParcialSiCumple(pendientes, cap, punto, c.fin(), c.u(), dividirPedido);
+                if (parcial == null) continue;
+                int carga = parcial.getPedido().getCantidadUnidades();
+                liberarPedidosDeAltaHolgura(c.rutaAnterior(), paradasLiberadas);
+                if (c.almacenDescarga() instanceof AlmacenIntermedio inter && inter.getStockActual() != null) {
+                    inter.setStockActual(Math.min(inter.getCapacidadMaxima(), inter.getStockActual() + c.cargaDescargada()));
+                }
+                return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), c.almacenDescarga(),
+                        c.llegadaDescarga(), c.cargaDescargada(), 0, List.of(), punto, instante, c.llegada(), c.fin(),
+                        c.km(), List.of(parcial), carga, almacenes, codigoRuta);
+            }
+        }
         return null;
+    }
+
+    /** Verifica si la unidad puede llevar parte del pedido más urgente y entregarla dentro de su plazo. */
+    private static boolean puedeEntregarParcialEnPlazo(List<ParadaRuta> pendientes, int cap,
+                                                       Ubicacion desde, LocalDateTime finTrasvase, UnidadTransporte u) {
+        if (cap <= 0 || pendientes.isEmpty()) return false;
+        Pedido orig = pendientes.get(0).getPedido();
+        if (orig == null || orig.getCantidadUnidades() <= cap || orig.getDestino() == null) return false;
+        int tramo = distancia(desde, orig.getDestino());
+        LocalDateTime llegadaEntrega = finTrasvase.plusSeconds(segundos(tramo, u));
+        return orig.getPlazoLimiteEntrega() == null || !llegadaEntrega.isAfter(orig.getPlazoLimiteEntrega());
+    }
+
+    /**
+     * Si el pedido más urgente de la unidad averiada supera {@code cap}, divide una parte de tamaño {@code cap}
+     * usando {@code dividirPedido} (siempre que la unidad llegue a entregarlo antes de su plazo).
+     */
+    private static ParadaRuta crearParadaParcialSiCumple(List<ParadaRuta> pendientes, int cap,
+                                                         Ubicacion desde, LocalDateTime finTrasvase,
+                                                         UnidadTransporte u,
+                                                         BiFunction<Pedido, Integer, Pedido> dividirPedido) {
+        if (!puedeEntregarParcialEnPlazo(pendientes, cap, desde, finTrasvase, u)) return null;
+        ParadaRuta origParada = pendientes.get(0);
+        Pedido parte = dividirPedido.apply(origParada.getPedido(), cap);
+        if (parte == null) return null;
+        return ParadaRuta.builder()
+                .pedido(parte)
+                .tiempoServicioMin(origParada.getTiempoServicioMin())
+                .entregada(false)
+                .build();
     }
 
     /** Verifica que, tras desviarse y trasvasar, todas las paradas propias sigan llegando dentro de su plazo. */

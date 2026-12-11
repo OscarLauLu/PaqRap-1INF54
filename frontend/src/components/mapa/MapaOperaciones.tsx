@@ -997,6 +997,8 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
                 const actividad = actividadEnParada(rutaDe.get(u.codigo));
                 if (actividad) return pendientes.length > 0 ? `${actividad} · quedan ${pendientes.length}` : actividad;
                 if (pendientes.length > 0) return `${pendientes.length} · sigue ${pendientes[0]}`;
+                const rescatadores = rutas.filter((r) => r.rescataA === u.codigo).map((r) => r.unidadCodigo);
+                if (rescatadores.length > 0) return `En rescate por ${rescatadores.join(', ')}`;
                 return rutaDe.has(u.codigo) ? 'Regresando al almacén' : 'Sin ruta asignada';
               })()}
             </FilaPopup>
@@ -1005,6 +1007,15 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
                 <span className="font-semibold text-red-700">Trasvase de la carga de {rutaDe.get(u.codigo)?.rescataA}</span>
               </FilaPopup>
             )}
+            {(() => {
+              const rescatadores = rutas.filter((r) => r.rescataA === u.codigo).map((r) => r.unidadCodigo);
+              if (rescatadores.length === 0) return null;
+              return (
+                <FilaPopup etiqueta="Socorro">
+                  <span className="font-semibold text-emerald-700">En camino / trasvase: {rescatadores.join(', ')}</span>
+                </FilaPopup>
+              );
+            })()}
             {u.estadoOperativo === 'AVERIADA' && (() => {
               const info = AVERIA_TIPO[tipoAveriaDe(u)];
               return (

@@ -541,33 +541,51 @@ public class SimulacionSession {
         for (Averia a : averiasActivas) {
             UnidadTransporte u = a.getUnidad();
             if (u == null) continue;
-            // Rescate: una unidad libre o que regresa va a trasvasar la carga (una vez por avería)
-            if (!averiasConRescate.contains(a.getCodigo())) {
-                Ruta rescate = PlanificadorTrasvase.planificar(a, enCurso.get(u.getCodigo()), unidades, enCurso,
-                        instante, almacenes, "RES-" + a.getCodigo());
-                if (rescate != null) {
-                    rescate.setId(RUTA_ID_SEQ.getAndIncrement());
-                    rescate.getParadas().forEach(p -> {
-                        if (p.getPedido() != null) p.getPedido().setRutaAsignadaId(rescate.getId());
-                    });
-                    rutas.add(rescate);
-                    registrarCostosYRutas(List.of(rescate));
-                    averiasConRescate.add(a.getCodigo());
-                    enCurso = Ruta.rutaEnCursoPorUnidad(rutas);
-                    String avisoRescate = rescate.getRescate().getAlmacenDescarga() != null
-                            ? "Vehículo " + rescate.getUnidadTransporte().getCodigo()
-                                + " deja " + rescate.getRescate().getCantidadDescargada()
-                                + " paquetes de alta holgura en " + rescate.getRescate().getAlmacenDescarga()
-                                + " y va a socorrer a " + u.getCodigo() + " (trasvase de "
-                                + rescate.getRescate().getCantidadProductos() + " paquetes)."
-                            : "Vehículo " + rescate.getUnidadTransporte().getCodigo()
-                                + " va a socorrer a " + u.getCodigo() + " (trasvase de "
-                                + rescate.getRescate().getCantidadProductos() + " paquetes).";
-                    eventos.registrar(instante, "RESCATE", avisoRescate);
-                    log.info("Sesión {}: {} va a rescatar {} paquetes de {} (trasvase {} a {})", sessionId,
-                            rescate.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
-                            u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());
-                }
+            // Rescate: mientras queden paquetes pendientes en la averiada, pueden acudir una o varias unidades
+            for (int intento = 0; intento < 10; intento++) {
+                Ruta rutaAv = enCurso.get(u.getCodigo());
+                if (rutaAv == null || rutaAv.cargaPendiente() <= 0) break;
+                String codRescate = "RES-" + a.getCodigo() + "-" + UUID.randomUUID().toString().substring(0, 4).toUpperCase();
+                Ruta rescate = PlanificadorTrasvase.planificar(a, rutaAv, unidades, enCurso,
+                        instante, almacenes, codRescate, null, (orig, cant) -> {
+                            Pedido parte = Pedido.builder()
+                                    .codigo(orig.getCodigo() + "-R" + UUID.randomUUID().toString().substring(0, 4).toUpperCase())
+                                    .codigoPadre(orig.getCodigoPadre() != null ? orig.getCodigoPadre() : orig.getCodigo())
+                                    .cantidadUnidades(cant)
+                                    .fechaHoraRegistro(orig.getFechaHoraRegistro())
+                                    .plazoLimiteEntrega(orig.getPlazoLimiteEntrega())
+                                    .estado(EstadoPedido.PLANIFICADO)
+                                    .tipoEntrega(orig.getTipoEntrega())
+                                    .nivelCriticidad(orig.getNivelCriticidad())
+                                    .destino(new Ubicacion(orig.getDestino().getPosX(), orig.getDestino().getPosY()))
+                                    .cliente(orig.getCliente())
+                                    .build();
+                            orig.setCantidadUnidades(orig.getCantidadUnidades() - cant);
+                            pedidosActivos.add(parte);
+                            return parte;
+                        });
+                if (rescate == null) break;
+                rescate.setId(RUTA_ID_SEQ.getAndIncrement());
+                rescate.getParadas().forEach(p -> {
+                    if (p.getPedido() != null) p.getPedido().setRutaAsignadaId(rescate.getId());
+                });
+                rutas.add(rescate);
+                registrarCostosYRutas(List.of(rescate));
+                averiasConRescate.add(a.getCodigo());
+                enCurso = Ruta.rutaEnCursoPorUnidad(rutas);
+                String avisoRescate = rescate.getRescate().getAlmacenDescarga() != null
+                        ? "Vehículo " + rescate.getUnidadTransporte().getCodigo()
+                            + " deja " + rescate.getRescate().getCantidadDescargada()
+                            + " paquetes de alta holgura en " + rescate.getRescate().getAlmacenDescarga()
+                            + " y va a socorrer a " + u.getCodigo() + " (trasvase de "
+                            + rescate.getRescate().getCantidadProductos() + " paquetes)."
+                        : "Vehículo " + rescate.getUnidadTransporte().getCodigo()
+                            + " va a socorrer a " + u.getCodigo() + " (trasvase de "
+                            + rescate.getRescate().getCantidadProductos() + " paquetes).";
+                eventos.registrar(instante, "RESCATE", avisoRescate);
+                log.info("Sesión {}: {} va a rescatar {} paquetes de {} (trasvase {} a {})", sessionId,
+                        rescate.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
+                        u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());
             }
             AtencionAverias.Cambio cambio = AtencionAverias.avanzar(a, u, enCurso.get(u.getCodigo()), instante, central, null);
             if (cambio != AtencionAverias.Cambio.NINGUNO) {

@@ -752,49 +752,69 @@ public class MotorSimulacion {
                 historialAverias.registrar(a, enCurso.get(u.getCodigo()));
                 eventos.registrar(instante, "AVERIA", textoAveria(u.getCodigo(), a));
             }
-            // Rescate: una unidad libre, regresando o con alta holgura (>= 36 h, dejando su carga en almacén) va a trasvasar
-            if (!registroRescates.tieneRescate(a.getCodigo())) {
+            // Rescate: mientras queden paquetes pendientes en la averiada, pueden acudir una o varias unidades
+            // (libres, con espacio libre, o con carga de alta holgura que descargan en almacén; incluso en partes)
+            for (int intento = 0; intento < 10; intento++) {
+                Ruta rutaAv = enCurso.get(u.getCodigo());
+                if (rutaAv == null || rutaAv.cargaPendiente() <= 0) break;
                 List<com.paqrap.logistics.planificacion.model.ParadaRuta> liberadasRescate = new ArrayList<>();
+                String codRescate = "RES-" + a.getCodigo() + "-" + UUID.randomUUID().toString().substring(0, 4).toUpperCase();
                 Ruta rescate = com.paqrap.logistics.planificacion.model.PlanificadorTrasvase.planificar(
-                        a, enCurso.get(u.getCodigo()), unidadRepository.findAll(), enCurso, instante, almacenes,
-                        "RES-" + a.getCodigo(), liberadasRescate);
-                if (rescate != null) {
-                    for (com.paqrap.logistics.planificacion.model.ParadaRuta p : liberadasRescate) {
-                        if (p.getPedido() != null) pedidoRepository.save(p.getPedido());
-                        paradaRutaRepository.delete(p);
-                    }
-                    if (!liberadasRescate.isEmpty()) {
-                        if (rescate.getAlmacenOrigen() != null) almacenRepository.save(rescate.getAlmacenOrigen());
-                        planificacionPendiente = true;
-                    }
-                    Ruta guardada = rutaRepository.save(rescate);
-                    guardada.setRescate(rescate.getRescate());
-                    registroRescates.registrar(guardada.getId(), rescate.getRescate());
-                    guardada.getParadas().forEach(p -> {
-                        if (p.getPedido() != null) {
-                            p.getPedido().setRutaAsignadaId(guardada.getId());
-                            pedidoRepository.save(p.getPedido());
-                        }
-                    });
-                    unidadRepository.save(guardada.getUnidadTransporte());
-                    registrarCostosYRutas(List.of(guardada));
-                    String avisoRescate = rescate.getRescate().getAlmacenDescarga() != null
-                            ? "Vehículo " + guardada.getUnidadTransporte().getCodigo()
-                                + " deja " + rescate.getRescate().getCantidadDescargada()
-                                + " paquetes de alta holgura en " + rescate.getRescate().getAlmacenDescarga()
-                                + " y va a socorrer a " + u.getCodigo() + " (trasvase de "
-                                + rescate.getRescate().getCantidadProductos() + " paquetes)."
-                            : "Vehículo " + guardada.getUnidadTransporte().getCodigo()
-                                + " va a socorrer a " + u.getCodigo() + " (trasvase de "
-                                + rescate.getRescate().getCantidadProductos() + " paquetes).";
-                    eventos.registrar(instante, "RESCATE", avisoRescate);
-                    log.info("{} va a rescatar {} paquetes de {} (trasvase {} a {})",
-                            guardada.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
-                            u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());
-                    todas = rutaRepository.findAll();
-                    registroRescates.adjuntar(todas);
-                    enCurso = Ruta.rutaEnCursoPorUnidad(todas);
+                        a, rutaAv, unidadRepository.findAll(), enCurso, instante, almacenes,
+                        codRescate, liberadasRescate, (orig, cant) -> {
+                            Pedido parte = Pedido.builder()
+                                    .codigo(orig.getCodigo() + "-R" + UUID.randomUUID().toString().substring(0, 4).toUpperCase())
+                                    .codigoPadre(orig.getCodigoPadre() != null ? orig.getCodigoPadre() : orig.getCodigo())
+                                    .cantidadUnidades(cant)
+                                    .fechaHoraRegistro(orig.getFechaHoraRegistro())
+                                    .plazoLimiteEntrega(orig.getPlazoLimiteEntrega())
+                                    .estado(com.paqrap.logistics.pedidos.model.EstadoPedido.PLANIFICADO)
+                                    .tipoEntrega(orig.getTipoEntrega())
+                                    .nivelCriticidad(orig.getNivelCriticidad())
+                                    .destino(new com.paqrap.logistics.redvial.model.Ubicacion(
+                                            orig.getDestino().getPosX(), orig.getDestino().getPosY()))
+                                    .cliente(orig.getCliente())
+                                    .build();
+                            orig.setCantidadUnidades(orig.getCantidadUnidades() - cant);
+                            pedidoRepository.save(orig);
+                            return pedidoRepository.save(parte);
+                        });
+                if (rescate == null) break;
+                for (com.paqrap.logistics.planificacion.model.ParadaRuta p : liberadasRescate) {
+                    if (p.getPedido() != null) pedidoRepository.save(p.getPedido());
+                    paradaRutaRepository.delete(p);
                 }
+                if (!liberadasRescate.isEmpty()) {
+                    if (rescate.getAlmacenOrigen() != null) almacenRepository.save(rescate.getAlmacenOrigen());
+                    planificacionPendiente = true;
+                }
+                Ruta guardada = rutaRepository.save(rescate);
+                guardada.setRescate(rescate.getRescate());
+                registroRescates.registrar(guardada.getId(), rescate.getRescate());
+                guardada.getParadas().forEach(p -> {
+                    if (p.getPedido() != null) {
+                        p.getPedido().setRutaAsignadaId(guardada.getId());
+                        pedidoRepository.save(p.getPedido());
+                    }
+                });
+                unidadRepository.save(guardada.getUnidadTransporte());
+                registrarCostosYRutas(List.of(guardada));
+                String avisoRescate = rescate.getRescate().getAlmacenDescarga() != null
+                        ? "Vehículo " + guardada.getUnidadTransporte().getCodigo()
+                            + " deja " + rescate.getRescate().getCantidadDescargada()
+                            + " paquetes de alta holgura en " + rescate.getRescate().getAlmacenDescarga()
+                            + " y va a socorrer a " + u.getCodigo() + " (trasvase de "
+                            + rescate.getRescate().getCantidadProductos() + " paquetes)."
+                        : "Vehículo " + guardada.getUnidadTransporte().getCodigo()
+                            + " va a socorrer a " + u.getCodigo() + " (trasvase de "
+                            + rescate.getRescate().getCantidadProductos() + " paquetes).";
+                eventos.registrar(instante, "RESCATE", avisoRescate);
+                log.info("{} va a rescatar {} paquetes de {} (trasvase {} a {})",
+                        guardada.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
+                        u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());
+                todas = rutaRepository.findAll();
+                registroRescates.adjuntar(todas);
+                enCurso = Ruta.rutaEnCursoPorUnidad(todas);
             }
             Ruta ruta = enCurso.get(u.getCodigo());
             List<com.paqrap.logistics.planificacion.model.ParadaRuta> liberadas = new ArrayList<>();
