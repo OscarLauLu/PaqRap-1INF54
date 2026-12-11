@@ -8,7 +8,7 @@ import { Bodega, PinPedido, VehiculoRealista } from './IconosMapa';
 import { pasaFiltroAlmacen, pasaFiltroUnidad, nivelSemaforoAlmacen, nivelSemaforoUT, type FiltrosPanel } from '../../hooks/filtros';
 import { parsearFechaLocal } from '../../utils/fechaLocal';
 import { averiasApi } from '../../api/averiasApi';
-import { crearHorario, distanciaEn, sinAlimentacion, suavizarReloj, type Horario, type HorarioRuta } from './movimiento';
+import { crearHorario, distanciaEn, suavizarReloj, type Horario, type HorarioRuta } from './movimiento';
 
 /** Recorrido planificado de un vehículo: sus paradas en orden (empezando por su origen). */
 export interface RutaMapa {
@@ -632,13 +632,12 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
   const dibujarContinuo = (ahora: number) => {
     const ms = simAhora(ahora);
     if (ms === null) return;
-    const msVisible = sinAlimentacion(ms);
     horariosRef.current.forEach((h, codigo) => {
       if (averiadosRef.current.has(codigo)) return;
       const tr = trazadosRef.current.get(codigo);
       const nodo = nodoVehiculo.current.get(codigo);
       if (!tr || !nodo) return;
-      const s = distanciaEn(h, msVisible);
+      const s = distanciaEn(h, ms);
       const { x, y, ang } = puntoEn(tr, s);
 
       // Si el vehículo está en la misma posición que el almacén y no está en ruta activa, desaparece del mapa
@@ -649,8 +648,8 @@ export const MapaOperaciones: React.FC<MapaOperacionesProps> = ({
           Math.abs(alm.ubicacion.posY - y) < 0.1,
       );
       const r = rutaDeRef.current.get(codigo);
-      const antesDeSalida = r?.horario ? msVisible < r.horario.salida : msVisible < h.t[0];
-      const despuesDeRetorno = r?.horario?.retorno !== undefined && msVisible >= r.horario.retorno;
+      const antesDeSalida = r?.horario ? ms < r.horario.salida : ms < h.t[0];
+      const despuesDeRetorno = r?.horario?.retorno !== undefined && ms >= r.horario.retorno;
 
       if (enAlm && (antesDeSalida || despuesDeRetorno)) {
         nodo.style.display = 'none';

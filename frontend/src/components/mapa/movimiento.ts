@@ -1,8 +1,8 @@
 // ===== Movimiento continuo según el horario de la ruta =====
 // Con el horario (salida, llegadas y acondicionamientos) y el reloj simulado, la posición se calcula
 // en cada cuadro: el vehículo avanza parejo aunque el backend solo informe cada pocos segundos.
-// Se siguen las mismas reglas que el motor: entre paradas avanza a ritmo constante, en cada parada se
-// queda la hora de acondicionamiento y durante la alimentación (12-13, 19-20 y 03-04) se detiene.
+// Se siguen las mismas reglas que el motor: entre paradas avanza a ritmo constante y en cada parada se
+// queda el tiempo de acondicionamiento (el refrigerio es individual en el almacén, nunca frena una ruta).
 
 /** Distancia sobre el camino (s, km) en cada instante clave (t, ms), en orden de tiempo */
 export type Horario = { s: number[]; t: number[] };
@@ -49,15 +49,6 @@ export const distanciaEn = (h: Horario, ms: number): number => {
     }
   }
   return h.s[h.s.length - 1];
-};
-
-/** Igual que el motor (Turno.esHoraAlimentacion): en esas horas los vehículos se detienen donde estaban */
-const HORAS_ALIMENTACION = new Set([3, 12, 19]);
-export const sinAlimentacion = (ms: number): number => {
-  const d = new Date(ms);
-  if (!HORAS_ALIMENTACION.has(d.getHours())) return ms;
-  d.setMinutes(0, 0, 0);
-  return d.getTime();
 };
 
 /**
