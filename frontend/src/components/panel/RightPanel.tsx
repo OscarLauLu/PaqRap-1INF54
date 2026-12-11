@@ -992,7 +992,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </div>
             </Tarjeta>
 
-            {/* En refrigerio: conductores comiendo en el almacén y cuánto les queda */}
+            {/* Siempre visible: sin nadie comiendo muestra "nadie" */}
             <Tarjeta
               titulo={`En refrigerio (${refrigerios.length})`}
               Icono={Coffee}
