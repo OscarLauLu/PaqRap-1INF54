@@ -382,11 +382,12 @@ public final class PlanificadorTrasvase {
     /** Almacén más cercano con espacio para recibir los paquetes dejados (el central siempre acepta). */
     private static Almacen almacenParaDescarga(Ubicacion desde, int carga, Collection<? extends Almacen> almacenes) {
         if (desde == null || almacenes == null) return null;
-        return almacenes.stream()
+        Almacen conEspacio = almacenes.stream()
                 .filter(x -> x.getUbicacion() != null && cabeEnAlmacen(x, carga))
                 .min(Comparator.comparingInt((Almacen x) -> distancia(desde, x.getUbicacion()))
                         .thenComparing(Almacen::getCodigo))
-                .orElseGet(() -> almacenMasCercano(desde, almacenes));
+                .orElse(null);
+        return conEspacio != null ? conEspacio : almacenMasCercano(desde, almacenes);
     }
 
     private static boolean cabeEnAlmacen(Almacen a, int carga) {
