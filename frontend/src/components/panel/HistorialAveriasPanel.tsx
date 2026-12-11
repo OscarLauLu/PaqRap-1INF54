@@ -34,15 +34,21 @@ const tonoHolgura = (holgura: number | null, margen: number | null) => {
   return 'text-green-700 bg-green-50 border-green-200';
 };
 
+const CLASE_CODIGO = 'underline decoration-dotted underline-offset-2 cursor-pointer hover:text-(--color-brand-500)';
+
 interface Props {
   averias: AveriaHistorial[];
+  /** Clic en el código de una unidad: la resalta en el mapa */
+  onSelectUnidad?: (codigo: string) => void;
+  /** Clic en el código de un pedido: lo resalta en el mapa */
+  onSelectPedido?: (codigo: string) => void;
 }
 
 /**
  * Historial de averías ocurridas con la holgura de los pedidos que llevaba cada unidad. Así el operador ve
  * si una avería tipo 1 (2 h detenida) puede esperar, o si hace falta que otra unidad vaya a socorrerla.
  */
-export const HistorialAveriasPanel: React.FC<Props> = ({ averias }) => {
+export const HistorialAveriasPanel: React.FC<Props> = ({ averias, onSelectUnidad, onSelectPedido }) => {
   const [abierta, setAbierta] = useState<string | null>(null);
 
   if (averias.length === 0) {
@@ -65,7 +71,28 @@ export const HistorialAveriasPanel: React.FC<Props> = ({ averias }) => {
             >
               <div className="flex items-center gap-2">
                 <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: tipo.color }} aria-hidden="true" />
-                <span className="font-bold text-(--color-ink-900)">{a.unidad ?? '—'}</span>
+                {onSelectUnidad && a.unidad ? (
+                  <span
+                    role="link"
+                    tabIndex={0}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectUnidad(a.unidad as string);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.stopPropagation();
+                        onSelectUnidad(a.unidad as string);
+                      }
+                    }}
+                    title={`Clic para resaltar ${a.unidad} en el mapa`}
+                    className={`font-bold text-(--color-ink-900) ${CLASE_CODIGO}`}
+                  >
+                    {a.unidad}
+                  </span>
+                ) : (
+                  <span className="font-bold text-(--color-ink-900)">{a.unidad ?? '—'}</span>
+                )}
                 <span className="text-[11px] font-semibold text-(--color-ink-500)">{tipo.nombre}</span>
                 <span className="ml-auto text-[11px] text-(--color-ink-500)">{hora(a.instante)}</span>
                 {expandida ? <ChevronUp size={14} className="text-(--color-ink-500)" /> : <ChevronDown size={14} className="text-(--color-ink-500)" />}
@@ -83,6 +110,12 @@ export const HistorialAveriasPanel: React.FC<Props> = ({ averias }) => {
                   </span>
                 )}
               </div>
+              {/* Pedidos en juego: se ven sin abrir la avería */}
+              {pendientes.length > 0 && (
+                <p className="mt-1 text-[11px] text-(--color-ink-500)">
+                  Pedidos en juego: <b className="text-(--color-ink-900)">{pendientes.map((p) => p.codigo).join(', ')}</b>
+                </p>
+              )}
               <p className={`mt-1 text-[12px] leading-snug ${requiereAtencion(a) ? 'font-semibold text-red-700' : 'text-(--color-ink-700)'}`}>
                 {a.decision}
               </p>
@@ -98,9 +131,40 @@ export const HistorialAveriasPanel: React.FC<Props> = ({ averias }) => {
                 {a.pedidos.map((p) => (
                   <div key={p.codigo} className="rounded-md bg-gray-50 px-2 py-1.5">
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold text-(--color-ink-900)">{p.codigo}</span>
+                      {onSelectPedido ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectPedido(p.codigo)}
+                          title="Clic para resaltar este pedido en el mapa"
+                          className={`font-semibold text-(--color-ink-900) ${CLASE_CODIGO}`}
+                        >
+                          {p.codigo}
+                        </button>
+                      ) : (
+                        <span className="font-semibold text-(--color-ink-900)">{p.codigo}</span>
+                      )}
                       <span className="ml-auto text-[11px] text-(--color-ink-500)">
-                        {p.estado === 'ENTREGADO' ? 'Entregado' : p.unidad ? `en ${p.unidad}` : 'por reasignar'}
+                        {p.estado === 'ENTREGADO' ? (
+                          'Entregado'
+                        ) : p.unidad ? (
+                          <>
+                            en{' '}
+                            {onSelectUnidad ? (
+                              <button
+                                type="button"
+                                onClick={() => onSelectUnidad(p.unidad as string)}
+                                title={`Clic para resaltar ${p.unidad} en el mapa`}
+                                className={`font-semibold ${CLASE_CODIGO}`}
+                              >
+                                {p.unidad}
+                              </button>
+                            ) : (
+                              p.unidad
+                            )}
+                          </>
+                        ) : (
+                          'por reasignar'
+                        )}
                       </span>
                     </div>
                     {p.estado !== 'ENTREGADO' && (

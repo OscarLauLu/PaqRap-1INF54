@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, AlertTriangle, CheckCircle2, ClipboardList, Car as CarIcon, Siren, Wrench, Save, Loader2, Package, PackagePlus } from 'lucide-react';
 import { RelojSimuladoData, Almacen, UnidadTransporte, Pedido, MetricasSimulacion, ESTADO_PEDIDO_LABEL, type Ubicacion } from '../../types';
 import type { TipoAveria } from '../../types/registro';
@@ -10,7 +10,8 @@ import { FILTROS_VACIOS, alternarCapa, capaAlmacen, nivelSemaforoAlmacen, type C
 import { ListaUnidadesPanel } from './ListaUnidadesPanel';
 import { ListaAlmacenesPanel } from './ListaAlmacenesPanel';
 import { ListaEnviosPanel } from './ListaEnviosPanel';
-import type { RutaApi } from '../../api/rutasApi';
+import { rutasApi, type RutaApi } from '../../api/rutasApi';
+import { parsearFechaLocal } from '../../utils/fechaLocal';
 import { EventosPanel } from './EventosPanel';
 import { HistorialAveriasPanel } from './HistorialAveriasPanel';
 import type { AveriaHistorial, EventoSistema, RefrigerioEnCurso } from '../../api/simulacionApi';
@@ -253,6 +254,17 @@ const textoHolgura = (min?: number | null) => {
   return h > 0 ? `${h} h ${m} m` : `${m} min`;
 };
 
+/** "2026-09-01T08:30:00" → "08:30" (la hora tal como la manda el simulador) */
+const horaCorta = (iso?: string | null) => (iso && iso.length >= 16 ? iso.slice(11, 16) : '');
+
+/** Quién lleva un pedido pendiente y cuándo llegaría (sale de las paradas aún no entregadas de las rutas) */
+interface InfoEnvio {
+  unidades: string[];
+  salidaTxt: string;
+  llegadaMs: number | null;
+  llegadaTxt: string;
+}
+
 export const RightPanel: React.FC<RightPanelProps> = ({
   reloj,
   almacenes,
@@ -406,6 +418,51 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       setRegistrandoAveria(false);
     }
   };
+
+  // Rutas: las que manda el padre o, si no llegan, las consulta el propio panel cada 5 s
+  const hayRutasDetalle = !!rutasDetalle && rutasDetalle.length > 0;
+  const [rutasPropias, setRutasPropias] = useState<RutaApi[]>([]);
+  useEffect(() => {
+    if (hayRutasDetalle) return;
+    let vivo = true;
+    const cargar = () => rutasApi.listar().then((lista) => { if (vivo) setRutasPropias(lista); });
+    cargar();
+    const t = setInterval(cargar, 5000);
+    return () => { vivo = false; clearInterval(t); };
+  }, [hayRutasDetalle]);
+  const rutasFuente: RutaApi[] = hayRutasDetalle ? (rutasDetalle as RutaApi[]) : rutasPropias;
+
+  // Por pedido pendiente: vehículo(s) que lo llevan, hora de salida y hora de llegada estimada
+  const envioDePedido = useMemo(() => {
+    const m = new Map<string, InfoEnvio>();
+    rutasFuente.forEach((r) => {
+      if (r.estado === 'COMPLETADA') return;
+      const salidaTxt = horaCorta(r.fechaHoraGeneracion);
+      (r.paradas || []).forEach((par) => {
+        if (par.entregada || !par.codigoPedido) return;
+        const llegadaMs = parsearFechaLocal(par.horaEstimadaLlegada);
+        const llegadaTxt = horaCorta(par.horaEstimadaLlegada);
+        const prev = m.get(par.codigoPedido);
+        if (!prev) {
+          m.set(par.codigoPedido, { unidades: [r.unidadCodigo], salidaTxt, llegadaMs, llegadaTxt });
+          return;
+        }
+        if (!prev.unidades.includes(r.unidadCodigo)) prev.unidades.push(r.unidadCodigo);
+        // Un pedido repartido en varias unidades queda completo cuando llega la última
+        if (llegadaMs !== null && (prev.llegadaMs === null || llegadaMs > prev.llegadaMs)) {
+          prev.llegadaMs = llegadaMs;
+          prev.llegadaTxt = llegadaTxt;
+        }
+        if (salidaTxt && (!prev.salidaTxt || salidaTxt < prev.salidaTxt)) prev.salidaTxt = salidaTxt;
+      });
+    });
+    return m;
+  }, [rutasFuente]);
+
+  // Códigos conocidos, para volver clicables los que aparecen en los mensajes de eventos
+  const unidadPorCodigo = useMemo(() => new Map(unidades.map((u) => [u.codigo, u])), [unidades]);
+  const codigosUnidades = useMemo(() => new Set(unidades.map((u) => u.codigo)), [unidades]);
+  const codigosPedidos = useMemo(() => new Set(pedidos.map((p) => p.codigo)), [pedidos]);
 
   const toggleSection = (section: string) => {
     setAbiertas((prev) => {
@@ -621,30 +678,70 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     const c = CRITICIDAD.find(x => x.valor === p.criticidad);
                     const limite = campo(p, ['fechaHoraLimite', 'fechaLimite', 'plazoLimite', 'horaLimite', 'fechaEntregaLimite']);
                     const esSel = selectedPedidoCodigo === p.codigo;
+                    const envio = envioDePedido.get(p.codigo);
+                    // Margen = plazo límite − llegada estimada (negativo: llegaría tarde)
+                    const limiteMs = limite !== undefined ? parsearFechaLocal(String(limite)) : null;
+                    const margenMin = envio && envio.llegadaMs !== null && limiteMs !== null
+                      ? Math.round((limiteMs - envio.llegadaMs) / 60000)
+                      : null;
                     return (
-                      <button
+                      <div
                         key={p.codigo}
-                        type="button"
+                        role="button"
+                        tabIndex={0}
                         onClick={() => onSelectPedido(p.codigo)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') onSelectPedido(p.codigo); }}
                         title="Clic para resaltar este pedido en el mapa"
-                        className={`w-full flex items-center gap-2 rounded-md border px-1.5 py-1 text-left text-[13px] cursor-pointer transition-colors ${
+                        className={`w-full rounded-md border px-1.5 py-1 text-left text-[13px] cursor-pointer transition-colors ${
                           esSel
                             ? 'border-(--color-brand-500) bg-(--color-brand-50)/70 ring-1 ring-(--color-brand-500)'
                             : 'border-transparent hover:bg-gray-50'
                         }`}
                       >
-                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c?.color }} />
-                        <span className="font-semibold text-(--color-ink-900) w-20 truncate">{p.codigo}</span>
-                        <span className="text-(--color-ink-500) flex-1 truncate">{ESTADO_PEDIDO_LABEL[p.estado] ?? p.estado}</span>
-                        {limite !== undefined && (
-                          <span className="text-[11px] text-(--color-ink-500) shrink-0" title="Plazo límite de entrega">
-                            {new Date(String(limite)).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                        <div className="flex items-center gap-2">
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c?.color }} />
+                          <span className="font-semibold text-(--color-ink-900) w-20 truncate">{p.codigo}</span>
+                          <span className="text-(--color-ink-500) flex-1 truncate">{ESTADO_PEDIDO_LABEL[p.estado] ?? p.estado}</span>
+                          {limite !== undefined && (
+                            <span className="text-[11px] text-(--color-ink-500) shrink-0" title="Plazo límite de entrega">
+                              {new Date(String(limite)).toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          )}
+                          <span className="text-[11px] font-semibold shrink-0 w-16 text-right" style={{ color: c?.color }} title="Tiempo que queda hasta el plazo límite">
+                            {textoHolgura(p.holguraMin) ?? c?.texto}
                           </span>
-                        )}
-                        <span className="text-[11px] font-semibold shrink-0 w-16 text-right" style={{ color: c?.color }} title="Tiempo que queda hasta el plazo límite">
-                          {textoHolgura(p.holguraMin) ?? c?.texto}
-                        </span>
-                      </button>
+                        </div>
+
+                        {/* Quién lo lleva, cuándo llega y cuánto margen queda frente al plazo */}
+                        <div className="mt-0.5 pl-4 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-(--color-ink-500)">
+                          {envio ? (
+                            <>
+                              {envio.unidades.map((cod) => (
+                                <span
+                                  key={cod}
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={(e) => { e.stopPropagation(); onSelectUnidad(cod); }}
+                                  onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); onSelectUnidad(cod); } }}
+                                  title={`Clic para resaltar ${cod} en el mapa`}
+                                  className="font-bold text-(--color-ink-900) underline decoration-dotted underline-offset-2 cursor-pointer hover:text-(--color-brand-500)"
+                                >
+                                  {cod}
+                                  {unidadPorCodigo.get(cod) && <span className="font-normal text-(--color-ink-500)"> {unidadPorCodigo.get(cod)?.tipoNombre}</span>}
+                                </span>
+                              ))}
+                              {envio.llegadaTxt && <span>llega <b className="text-(--color-ink-900)">{envio.llegadaTxt}</b></span>}
+                              {margenMin !== null && (
+                                <span className={`font-bold ${margenMin < 0 ? 'text-red-600' : margenMin < 60 ? 'text-amber-600' : 'text-green-700'}`}>
+                                  {margenMin < 0 ? `tarde ${textoHolgura(-margenMin)}` : `margen ${textoHolgura(margenMin)}`}
+                                </span>
+                              )}
+                            </>
+                          ) : p.estado === 'REGISTRADO' ? (
+                            <span className="font-bold text-red-600">sin vehículo asignado</span>
+                          ) : null}
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
@@ -735,7 +832,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   </button>
                   {verHistorial && (
                     <div className="mt-2">
-                      <HistorialAveriasPanel averias={historialAverias} />
+                      <HistorialAveriasPanel averias={historialAverias} onSelectUnidad={onSelectUnidad} onSelectPedido={onSelectPedido} />
                     </div>
                   )}
                 </div>
@@ -755,6 +852,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 eventos={eventos}
                 bloqueosOcurridos={metricas.bloqueosOcurridos}
                 averiasOcurridas={metricas.averiasOcurridas}
+                unidadesConocidas={codigosUnidades}
+                pedidosConocidos={codigosPedidos}
+                onSelectUnidad={onSelectUnidad}
+                onSelectPedido={onSelectPedido}
+                onIrA={(destino) => irATarjeta(destino)}
               />
             </Tarjeta>
           </>
@@ -900,7 +1002,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 abierta={abiertas.has('refrigerio')}
                 onToggle={() => toggleSection('refrigerio')}
               >
-                <RefrigeriosPanel refrigerios={refrigerios} />
+                <RefrigeriosPanel refrigerios={refrigerios} onSelectUnidad={onSelectUnidad} />
               </Tarjeta>
             )}
           </>
@@ -948,13 +1050,15 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             <ListaAlmacenesPanel
               almacenes={almacenes}
               pedidos={pedidos}
-              rutas={rutasDetalle}
+              rutas={rutasFuente}
               reloj={reloj}
               filtroSemaforo={filtros.semaforoAlmacen}
               selectedAlmacenCodigo={selectedAlmacenCodigo}
               onSelectAlmacen={onSelectAlmacen}
               selectedPedidoCodigo={selectedPedidoCodigo}
               onSelectPedido={onSelectPedido}
+              unidades={unidades}
+              onSelectUnidad={onSelectUnidad}
             />
           </div>
         )}
