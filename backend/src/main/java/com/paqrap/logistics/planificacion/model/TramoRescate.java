@@ -36,4 +36,17 @@ public class TramoRescate {
     /** Fin del trasvase: desde aquí la carga ya va en la unidad que rescata */
     private LocalDateTime fin;
     private int cantidadProductos;
+    /** Solo si la unidad venía en ruta con espacio libre (sin descargar en almacén): paquetes propios que ya llevaba. */
+    private int cantidadPropiaPrevia;
+
+    /** Solo si la unidad venía con carga de alta holgura: almacén donde la deja antes de ir al rescate. */
+    private Ubicacion puntoDescarga;
+    private LocalDateTime llegadaDescarga;
+    private String almacenDescarga;
+    private int cantidadDescargada;
+
+    /** true si la unidad aún va camino al almacén a dejar su carga de alta holgura antes de rescatar. */
+    public boolean descargaPendiente(LocalDateTime instante) {
+        return puntoDescarga != null && llegadaDescarga != null && instante != null && instante.isBefore(llegadaDescarga);
+    }
 }

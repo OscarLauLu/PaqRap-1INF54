@@ -30,8 +30,11 @@ public final class CaminoRuta {
     public static List<Ubicacion> puntosDeVisita(Ruta r, Ubicacion retorno) {
         List<Ubicacion> puntos = new ArrayList<>();
         if (r.getRescate() != null) {
-            // Ruta de rescate: desde donde estaba la unidad hasta el punto de la avería (trasvase)
+            // Ruta de rescate: desde donde estaba (pasando por almacén si dejó carga de alta holgura) hasta la avería
             puntos.add(r.getRescate().getPartida());
+            if (r.getRescate().getPuntoDescarga() != null) {
+                puntos.add(r.getRescate().getPuntoDescarga());
+            }
             puntos.add(r.getRescate().getPuntoTrasvase());
         } else {
             puntos.add(r.getAlmacenOrigen().getUbicacion());

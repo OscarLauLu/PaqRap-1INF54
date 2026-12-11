@@ -1,6 +1,7 @@
 package com.paqrap.logistics.planificacion.model;
 
 import com.paqrap.logistics.almacen.model.Almacen;
+import com.paqrap.logistics.almacen.model.AlmacenIntermedio;
 import com.paqrap.logistics.flota.model.Averia;
 import com.paqrap.logistics.flota.model.EstadoOperativo;
 import com.paqrap.logistics.flota.model.UnidadTransporte;
@@ -12,6 +13,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -20,7 +22,14 @@ import java.util.Map;
  * 30 min en el punto de la avería). Decisión del equipo: el ACO solo arma rutas que salen de un
  * almacén, así que el rescate se arma con esta regla simple, aparte del ACO:
  * <ol>
- *   <li>Candidatas: unidades libres (DISPONIBLE) o que regresan al almacén sin carga pendiente.</li>
+ *   <li>Candidatas prioritarias: unidades libres (DISPONIBLE) o que regresan al almacén sin carga pendiente.</li>
+ *   <li>Respaldo con espacio libre: si ninguna unidad libre/vacía puede rescatar, una unidad EN_RUTA que
+ *       todavía no está llena y tiene espacio suficiente para al menos un pedido de la averiada se desvía
+ *       directamente a trasvasarlo sin soltar su propia carga (siempre que sus entregas propias sigan en plazo).</li>
+ *   <li>Respaldo por alta holgura (solo si todos los demás vehículos están llenos): si nadie libre ni con
+ *       espacio libre pudo rescatar y la averiada lleva pedidos urgentes (&lt; 36 h de holgura), una unidad
+ *       EN_RUTA llena cuyos pedidos pendientes tengan alta holgura (&ge; 36 h) deja primero su carga en el
+ *       almacén más cercano (los pedidos vuelven a planificarse) y luego acude al rescate.</li>
  *   <li>Deben llegar y terminar el trasvase antes de que la averiada deje el lugar (tipo 2 y 3: a las
  *       4 h) o se reincorpore (tipo 1: a las 2 h).</li>
  *   <li>Tipo 1 solo se rescata si esperar las 2 h haría llegar tarde algún pedido.</li>
@@ -31,20 +40,33 @@ import java.util.Map;
  */
 public final class PlanificadorTrasvase {
 
+    /** Umbral mínimo de holgura (horas) para que una unidad en ruta pueda dejar su carga en un almacén e ir al rescate. */
+    public static final long HOLGURA_ALTA_HORAS = 36;
+
     private PlanificadorTrasvase() {
+    }
+
+    /** Sobrecarga conveniente sin captura de paradas liberadas (usada por pruebas y sesiones en memoria). */
+    public static Ruta planificar(Averia a, Ruta rutaAveriada, Collection<UnidadTransporte> flota,
+                                  Map<String, Ruta> enCurso, LocalDateTime instante,
+                                  Collection<? extends Almacen> almacenes, String codigoRuta) {
+        return planificar(a, rutaAveriada, flota, enCurso, instante, almacenes, codigoRuta, null);
     }
 
     /**
      * Arma la ruta de rescate para la avería, o devuelve null si hoy no hace falta o no hay quién llegue a
-     * tiempo. Si la arma, mueve las paradas rescatadas desde la ruta averiada a la nueva ruta.
+     * tiempo. Si la arma, mueve las paradas rescatadas desde la ruta averiada a la nueva ruta. Si recurre a
+     * una unidad con carga de alta holgura (&ge; 36 h), agrega sus paradas liberadas a {@code paradasLiberadas}.
      *
-     * @param rutaAveriada  ruta en curso de la unidad averiada
-     * @param enCurso       ruta en curso de cada unidad (para saber quién está regresando)
-     * @param codigoRuta    código para la nueva ruta
+     * @param rutaAveriada     ruta en curso de la unidad averiada
+     * @param enCurso          ruta en curso de cada unidad (para saber quién está regresando o con alta holgura)
+     * @param codigoRuta       código para la nueva ruta
+     * @param paradasLiberadas lista opcional donde se registran las paradas devueltas al almacén (para borrar en BD)
      */
     public static Ruta planificar(Averia a, Ruta rutaAveriada, Collection<UnidadTransporte> flota,
                                   Map<String, Ruta> enCurso, LocalDateTime instante,
-                                  Collection<? extends Almacen> almacenes, String codigoRuta) {
+                                  Collection<? extends Almacen> almacenes, String codigoRuta,
+                                  List<ParadaRuta> paradasLiberadas) {
         if (a == null || a.isResuelta() || a.getUnidad() == null || rutaAveriada == null || instante == null) return null;
         UnidadTransporte averiada = a.getUnidad();
         Ubicacion punto = a.getUbicacionFalla() != null ? a.getUbicacionFalla() : averiada.getUbicacionActual();
@@ -63,8 +85,10 @@ public final class PlanificadorTrasvase {
         if (limite == null || !limite.isAfter(instante)) return null;
         if (!a.seTrasladaAlCentral() && !esperarHariaLlegarTarde(pendientes, a)) return null;
 
-        // Candidatas, de la que llega primero a la que llega último
-        record Candidata(UnidadTransporte u, Ruta regreso, LocalDateTime llegada, LocalDateTime fin, int km) {}
+        // 1. Candidatas directas: DISPONIBLE o EN_RUTA regresando sin carga pendiente
+        record Candidata(UnidadTransporte u, Ruta rutaAnterior, Almacen almacenDescarga,
+                         LocalDateTime llegadaDescarga, int cargaDescargada,
+                         LocalDateTime llegada, LocalDateTime fin, int km) {}
         List<Candidata> candidatas = new ArrayList<>();
         for (UnidadTransporte u : flota) {
             if (u == averiada || u.isDadaDeBaja() || u.getTipo() == null || u.getUbicacionActual() == null) continue;
@@ -79,27 +103,194 @@ public final class PlanificadorTrasvase {
             LocalDateTime llegada = instante.plusSeconds(segundos(km, u));
             LocalDateTime fin = llegada.plusMinutes(TramoRescate.DURACION_TRASVASE_MIN);
             if (fin.isAfter(limite)) continue;
-            candidatas.add(new Candidata(u, regreso, llegada, fin, km));
+            candidatas.add(new Candidata(u, regreso, null, null, 0, llegada, fin, km));
         }
         candidatas.sort(Comparator.comparing(Candidata::llegada)
                 .thenComparing(c -> -c.u().getTipo().getCapacidadMaxima())
                 .thenComparing(c -> c.u().getCodigo()));
 
         for (Candidata c : candidatas) {
-            List<ParadaRuta> rescatadas = new ArrayList<>();
-            int carga = 0;
-            for (ParadaRuta p : pendientes) {
-                int q = p.getPedido().getCantidadUnidades();
-                if (carga + q <= c.u().getTipo().getCapacidadMaxima()) {
-                    rescatadas.add(p);
-                    carga += q;
-                }
-            }
+            List<ParadaRuta> rescatadas = seleccionarParadas(pendientes, c.u().getTipo().getCapacidadMaxima());
             if (rescatadas.isEmpty()) continue;   // no le cabe ni un pedido: se prueba la siguiente
-            return armarRuta(a, averiada, rutaAveriada, c.u(), c.regreso(), punto, instante, c.llegada(), c.fin(),
+            int carga = rescatadas.stream().mapToInt(p -> p.getPedido().getCantidadUnidades()).sum();
+            return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), null, null, 0, 0,
+                    List.of(), punto, instante, c.llegada(), c.fin(), c.km(), rescatadas, carga, almacenes, codigoRuta);
+        }
+
+        // 2. Respaldo con espacio libre: unidades EN_RUTA que NO están llenas y pueden llevar al menos un pedido
+        //    de la averiada en su espacio restante sin soltar su propia carga (ni atrasar sus propias entregas).
+        List<Candidata> conEspacio = new ArrayList<>();
+        for (UnidadTransporte u : flota) {
+            if (u == averiada || u.isDadaDeBaja() || u.getTipo() == null || u.getUbicacionActual() == null) continue;
+            if (u.getEstadoOperativo() != EstadoOperativo.EN_RUTA) continue;
+            Ruta rutaActual = enCurso.get(u.getCodigo());
+            if (rutaActual == null || rutaActual.getRescate() != null) continue;
+            int cargaActual = rutaActual.cargaPendiente();
+            int espacioLibre = u.getTipo().getCapacidadMaxima() - cargaActual;
+            if (cargaActual <= 0 || espacioLibre <= 0) continue;
+
+            int km = distancia(u.getUbicacionActual(), punto);
+            LocalDateTime llegada = instante.plusSeconds(segundos(km, u));
+            LocalDateTime fin = llegada.plusMinutes(TramoRescate.DURACION_TRASVASE_MIN);
+            if (fin.isAfter(limite)) continue;
+            conEspacio.add(new Candidata(u, rutaActual, null, null, cargaActual, llegada, fin, km));
+        }
+        conEspacio.sort(Comparator.comparing(Candidata::llegada)
+                .thenComparing(c -> -(c.u().getTipo().getCapacidadMaxima() - c.cargaDescargada()))
+                .thenComparing(c -> c.u().getCodigo()));
+
+        for (Candidata c : conEspacio) {
+            int espacioLibre = c.u().getTipo().getCapacidadMaxima() - c.cargaDescargada();
+            List<ParadaRuta> rescatadas = seleccionarParadas(pendientes, espacioLibre);
+            if (rescatadas.isEmpty()) continue;
+            List<ParadaRuta> propias = c.rutaAnterior().getParadas().stream()
+                    .filter(p -> !p.isEntregada() && p.getPedido() != null)
+                    .toList();
+            if (!propiasCumplenPlazo(propias, rescatadas, punto, c.fin(), c.u())) continue;
+            int cargaRescatada = rescatadas.stream().mapToInt(p -> p.getPedido().getCantidadUnidades()).sum();
+            return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), null, null, 0, c.cargaDescargada(),
+                    propias, punto, instante, c.llegada(), c.fin(), c.km(), rescatadas, cargaRescatada, almacenes, codigoRuta);
+        }
+
+        // 3. Respaldo por alta holgura (>= 36 h): solo cuando TODOS los demás vehículos operativos están llenos
+        //    (ninguno disponible, ninguno regresando vacío y ninguno con espacio libre).
+        if (hayAlgunVehiculoConEspacio(flota, enCurso, averiada)) return null;
+
+        LocalDateTime corteAltaHolgura = instante.plusHours(HOLGURA_ALTA_HORAS);
+        boolean averiadaTieneUrgentes = pendientes.stream().anyMatch(p ->
+                p.getPedido().getPlazoLimiteEntrega() != null
+                        && p.getPedido().getPlazoLimiteEntrega().isBefore(corteAltaHolgura));
+        if (!averiadaTieneUrgentes || almacenes == null || almacenes.isEmpty()) return null;
+
+        List<Candidata> conDescarga = new ArrayList<>();
+        for (UnidadTransporte u : flota) {
+            if (u == averiada || u.isDadaDeBaja() || u.getTipo() == null || u.getUbicacionActual() == null) continue;
+            if (u.getEstadoOperativo() != EstadoOperativo.EN_RUTA) continue;
+            Ruta rutaActual = enCurso.get(u.getCodigo());
+            if (rutaActual == null || rutaActual.getRescate() != null) continue;
+            int cargaActual = rutaActual.cargaPendiente();
+            if (cargaActual <= 0 || !todosConAltaHolgura(rutaActual, corteAltaHolgura)) continue;
+
+            Almacen alm = almacenParaDescarga(u.getUbicacionActual(), cargaActual, almacenes);
+            if (alm == null || alm.getUbicacion() == null) continue;
+            int kmADescarga = distancia(u.getUbicacionActual(), alm.getUbicacion());
+            LocalDateTime llegadaDesc = instante.plusSeconds(segundos(kmADescarga, u));
+            int kmARescate = distancia(alm.getUbicacion(), punto);
+            LocalDateTime llegada = llegadaDesc.plusSeconds(segundos(kmARescate, u));
+            LocalDateTime fin = llegada.plusMinutes(TramoRescate.DURACION_TRASVASE_MIN);
+            if (fin.isAfter(limite)) continue;
+            conDescarga.add(new Candidata(u, rutaActual, alm, llegadaDesc, cargaActual, llegada, fin, kmADescarga + kmARescate));
+        }
+        conDescarga.sort(Comparator.comparing(Candidata::llegada)
+                .thenComparing(c -> -c.u().getTipo().getCapacidadMaxima())
+                .thenComparing(c -> c.u().getCodigo()));
+
+        for (Candidata c : conDescarga) {
+            List<ParadaRuta> rescatadas = seleccionarParadas(pendientes, c.u().getTipo().getCapacidadMaxima());
+            if (rescatadas.isEmpty()) continue;
+            int carga = rescatadas.stream().mapToInt(p -> p.getPedido().getCantidadUnidades()).sum();
+            liberarPedidosDeAltaHolgura(c.rutaAnterior(), paradasLiberadas);
+            if (c.almacenDescarga() instanceof AlmacenIntermedio inter && inter.getStockActual() != null) {
+                inter.setStockActual(Math.min(inter.getCapacidadMaxima(), inter.getStockActual() + c.cargaDescargada()));
+            }
+            return armarRuta(a, averiada, rutaAveriada, c.u(), c.rutaAnterior(), c.almacenDescarga(),
+                    c.llegadaDescarga(), c.cargaDescargada(), 0, List.of(), punto, instante, c.llegada(), c.fin(),
                     c.km(), rescatadas, carga, almacenes, codigoRuta);
         }
         return null;
+    }
+
+    /**
+     * true si existe al menos otro vehículo operativo (DISPONIBLE o EN_RUTA) que NO está lleno
+     * (carga pendiente &lt; capacidad máxima). El rescate dejando pedidos de alta holgura en almacén
+     * solo se activa cuando todos los demás vehículos están llenos.
+     */
+    private static boolean hayAlgunVehiculoConEspacio(Collection<UnidadTransporte> flota,
+                                                      Map<String, Ruta> enCurso,
+                                                      UnidadTransporte averiada) {
+        for (UnidadTransporte u : flota) {
+            if (u == averiada || u.isDadaDeBaja() || u.getTipo() == null) continue;
+            if (u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE) return true;
+            if (u.getEstadoOperativo() == EstadoOperativo.EN_RUTA) {
+                Ruta r = enCurso.get(u.getCodigo());
+                int carga = r != null ? r.cargaPendiente() : 0;
+                if (carga < u.getTipo().getCapacidadMaxima()) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Verifica que, tras desviarse y trasvasar, todas las paradas propias sigan llegando dentro de su plazo. */
+    private static boolean propiasCumplenPlazo(List<ParadaRuta> propias, List<ParadaRuta> rescatadas,
+                                               Ubicacion desde, LocalDateTime salida, UnidadTransporte u) {
+        List<ParadaRuta> porVisitar = new ArrayList<>(propias.size() + rescatadas.size());
+        porVisitar.addAll(propias);
+        porVisitar.addAll(rescatadas);
+        Ubicacion actual = desde;
+        LocalDateTime t = salida;
+        while (!porVisitar.isEmpty()) {
+            final Ubicacion pos = actual;
+            ParadaRuta sig = porVisitar.stream()
+                    .min(Comparator.comparingInt((ParadaRuta p) -> distancia(pos, p.getPedido().getDestino()))
+                            .thenComparing(p -> p.getPedido().getCodigo()))
+                    .orElseThrow();
+            porVisitar.remove(sig);
+            int tramo = distancia(actual, sig.getPedido().getDestino());
+            t = t.plusSeconds(segundos(tramo, u));
+            if (propias.contains(sig) && sig.getPedido().getPlazoLimiteEntrega() != null
+                    && t.isAfter(sig.getPedido().getPlazoLimiteEntrega())) {
+                return false;
+            }
+            t = t.plusMinutes(sig.getTiempoServicioMin());
+            actual = sig.getPedido().getDestino();
+        }
+        return true;
+    }
+
+    private static List<ParadaRuta> seleccionarParadas(List<ParadaRuta> pendientes, int capacidadMaxima) {
+        List<ParadaRuta> rescatadas = new ArrayList<>();
+        int carga = 0;
+        for (ParadaRuta p : pendientes) {
+            int q = p.getPedido().getCantidadUnidades();
+            if (carga + q <= capacidadMaxima) {
+                rescatadas.add(p);
+                carga += q;
+            }
+        }
+        return rescatadas;
+    }
+
+    /** true si todas las paradas pendientes de la ruta tienen plazo >= corte (alta holgura). */
+    private static boolean todosConAltaHolgura(Ruta ruta, LocalDateTime corteAltaHolgura) {
+        boolean hayPendientes = false;
+        for (ParadaRuta p : ruta.getParadas()) {
+            if (p.isEntregada()) continue;
+            hayPendientes = true;
+            if (p.getPedido() == null || p.getPedido().getPlazoLimiteEntrega() == null) return false;
+            if (p.getPedido().getPlazoLimiteEntrega().isBefore(corteAltaHolgura)) return false;
+        }
+        return hayPendientes;
+    }
+
+    /**
+     * Libera las paradas pendientes de la unidad de alta holgura que dejará su carga en un almacén
+     * antes de acudir al rescate: sus pedidos vuelven a REGISTRADO para reasignarse.
+     */
+    private static void liberarPedidosDeAltaHolgura(Ruta ruta, List<ParadaRuta> paradasLiberadas) {
+        Iterator<ParadaRuta> it = ruta.getParadas().iterator();
+        while (it.hasNext()) {
+            ParadaRuta p = it.next();
+            if (p.isEntregada()) continue;
+            if (p.getPedido() != null) {
+                p.getPedido().setEstado(EstadoPedido.REGISTRADO);
+                p.getPedido().setRutaAsignadaId(null);
+                p.getPedido().setUnidadAsignadaId(null);
+            }
+            it.remove();
+            p.setRuta(null);
+            if (paradasLiberadas != null) paradasLiberadas.add(p);
+        }
+        ruta.setEstado(EstadoRuta.COMPLETADA);
     }
 
     /** Tipo 1: con la demora de 2 h, ¿algún pedido pendiente llegaría después de su plazo? */
@@ -111,19 +302,32 @@ public final class PlanificadorTrasvase {
     }
 
     private static Ruta armarRuta(Averia a, UnidadTransporte averiada, Ruta rutaAveriada, UnidadTransporte rescata,
-                                  Ruta regreso, Ubicacion punto, LocalDateTime salida, LocalDateTime llegada,
+                                  Ruta rutaAnterior, Almacen almacenDescarga, LocalDateTime llegadaDescarga,
+                                  int cargaDescargada, int cargaPropiaPrevia, List<ParadaRuta> paradasPropias,
+                                  Ubicacion punto, LocalDateTime salida, LocalDateTime llegada,
                                   LocalDateTime fin, int kmIda, List<ParadaRuta> rescatadas, int carga,
                                   Collection<? extends Almacen> almacenes, String codigoRuta) {
+        Ubicacion puntoDesc = almacenDescarga != null && almacenDescarga.getUbicacion() != null
+                ? new Ubicacion(almacenDescarga.getUbicacion().getPosX(), almacenDescarga.getUbicacion().getPosY())
+                : null;
+        String nombreAlmacenDesc = almacenDescarga != null
+                ? (almacenDescarga.getNombre() != null ? almacenDescarga.getNombre() : almacenDescarga.getCodigo())
+                : null;
         Ruta ruta = Ruta.builder()
                 .codigo(codigoRuta)
                 .unidadTransporte(rescata)
-                .almacenOrigen(almacenMasCercano(rescata.getUbicacionActual(), almacenes))
+                .almacenOrigen(almacenDescarga != null ? almacenDescarga : almacenMasCercano(rescata.getUbicacionActual(), almacenes))
                 .fechaHoraGeneracion(salida)
                 .estado(EstadoRuta.EN_EJECUCION)
                 .rescate(TramoRescate.builder()
                         .codigoAveria(a.getCodigo())
                         .unidadAveriada(averiada.getCodigo())
                         .partida(new Ubicacion(rescata.getUbicacionActual().getPosX(), rescata.getUbicacionActual().getPosY()))
+                        .puntoDescarga(puntoDesc)
+                        .llegadaDescarga(llegadaDescarga)
+                        .almacenDescarga(nombreAlmacenDesc)
+                        .cantidadDescargada(cargaDescargada)
+                        .cantidadPropiaPrevia(cargaPropiaPrevia)
                         .puntoTrasvase(new Ubicacion(punto.getPosX(), punto.getPosY()))
                         .salida(salida)
                         .llegada(llegada)
@@ -133,7 +337,9 @@ public final class PlanificadorTrasvase {
                 .build();
 
         // Entregas desde el punto de la avería: siempre a la parada pendiente más cercana
-        List<ParadaRuta> porVisitar = new ArrayList<>(rescatadas);
+        List<ParadaRuta> porVisitar = new ArrayList<>(rescatadas.size() + paradasPropias.size());
+        porVisitar.addAll(rescatadas);
+        porVisitar.addAll(paradasPropias);
         Ubicacion actual = punto;
         LocalDateTime t = fin;
         int km = kmIda;
@@ -148,7 +354,11 @@ public final class PlanificadorTrasvase {
             int tramo = distancia(actual, siguiente.getPedido().getDestino());
             km += tramo;
             t = t.plusSeconds(segundos(tramo, rescata));
-            rutaAveriada.getParadas().remove(siguiente);
+            if (paradasPropias.contains(siguiente) && rutaAnterior != null) {
+                rutaAnterior.getParadas().remove(siguiente);
+            } else {
+                rutaAveriada.getParadas().remove(siguiente);
+            }
             siguiente.setRuta(ruta);
             siguiente.setOrden(orden++);
             siguiente.setEntregada(false);
@@ -163,10 +373,27 @@ public final class PlanificadorTrasvase {
         ruta.setCostoTotal(km * rescata.getTipo().getCostoPorKm());
         ruta.setTiempoEstimadoMin((int) Duration.between(salida, t).toMinutes());
 
-        // La unidad que regresaba se desvía: su regreso termina aquí
-        if (regreso != null) regreso.setEstado(EstadoRuta.COMPLETADA);
+        // La unidad que regresaba o dejó su carga de alta holgura se desvía: su ruta anterior termina aquí
+        if (rutaAnterior != null) rutaAnterior.setEstado(EstadoRuta.COMPLETADA);
         rescata.setEstadoOperativo(EstadoOperativo.EN_RUTA);
         return ruta;
+    }
+
+    /** Almacén más cercano con espacio para recibir los paquetes dejados (el central siempre acepta). */
+    private static Almacen almacenParaDescarga(Ubicacion desde, int carga, Collection<? extends Almacen> almacenes) {
+        if (desde == null || almacenes == null) return null;
+        return almacenes.stream()
+                .filter(x -> x.getUbicacion() != null && cabeEnAlmacen(x, carga))
+                .min(Comparator.comparingInt((Almacen x) -> distancia(desde, x.getUbicacion()))
+                        .thenComparing(Almacen::getCodigo))
+                .orElseGet(() -> almacenMasCercano(desde, almacenes));
+    }
+
+    private static boolean cabeEnAlmacen(Almacen a, int carga) {
+        if (a instanceof AlmacenIntermedio inter && inter.getStockActual() != null) {
+            return inter.getStockActual() + carga <= inter.getCapacidadMaxima();
+        }
+        return true;
     }
 
     private static Almacen almacenMasCercano(Ubicacion desde, Collection<? extends Almacen> almacenes) {

@@ -194,11 +194,18 @@ public class Ruta {
     }
 
     /**
-     * Paquetes que lleva físicamente el vehículo de esta ruta en ese instante: en una ruta de rescate,
-     * antes de terminar el trasvase la carga sigue en la unidad averiada.
+     * Paquetes que lleva físicamente el vehículo de esta ruta en ese instante: si primero va al almacén
+     * a dejar carga de alta holgura lleva esos paquetes; tras dejarlos y mientras dura el trasvase va
+     * vacío (la carga rescatada sigue en la unidad averiada hasta el fin del trasvase).
      */
     public int cargaABordo(LocalDateTime instante) {
-        return trasvasePendiente(instante) ? 0 : cargaPendiente();
+        if (rescate != null && rescate.descargaPendiente(instante)) {
+            return rescate.getCantidadDescargada();
+        }
+        if (trasvasePendiente(instante)) {
+            return rescate.getCantidadPropiaPrevia();
+        }
+        return cargaPendiente();
     }
 
     /**
@@ -247,11 +254,19 @@ public class Ruta {
         if (estado == EstadoRuta.PLANIFICADA) estado = EstadoRuta.EN_EJECUCION;
         LocalDateTime salida = rescate.getSalida();
         LocalDateTime llegada = rescate.getLlegada();
-        if (instante.isBefore(llegada)) {
-            long total = java.time.Duration.between(salida, llegada).getSeconds();
+        if (rescate.descargaPendiente(instante)) {
+            LocalDateTime llegadaDesc = rescate.getLlegadaDescarga();
+            long total = java.time.Duration.between(salida, llegadaDesc).getSeconds();
             long hecho = Math.max(0, java.time.Duration.between(salida, instante).getSeconds());
             double f = total > 0 ? Math.min(1.0, (double) hecho / total) : 1.0;
-            unidadTransporte.setUbicacionActual(enL(rescate.getPartida(), rescate.getPuntoTrasvase(), f));
+            unidadTransporte.setUbicacionActual(enL(rescate.getPartida(), rescate.getPuntoDescarga(), f));
+        } else if (instante.isBefore(llegada)) {
+            Ubicacion desde = rescate.getPuntoDescarga() != null ? rescate.getPuntoDescarga() : rescate.getPartida();
+            LocalDateTime tDesde = rescate.getLlegadaDescarga() != null ? rescate.getLlegadaDescarga() : salida;
+            long total = java.time.Duration.between(tDesde, llegada).getSeconds();
+            long hecho = Math.max(0, java.time.Duration.between(tDesde, instante).getSeconds());
+            double f = total > 0 ? Math.min(1.0, (double) hecho / total) : 1.0;
+            unidadTransporte.setUbicacionActual(enL(desde, rescate.getPuntoTrasvase(), f));
         } else {
             Ubicacion punto = rescate.getPuntoTrasvase();
             unidadTransporte.setUbicacionActual(new Ubicacion(punto.getPosX(), punto.getPosY()));

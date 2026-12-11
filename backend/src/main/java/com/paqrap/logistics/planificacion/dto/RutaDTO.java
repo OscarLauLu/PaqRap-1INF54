@@ -38,9 +38,12 @@ public class RutaDTO {
     private LocalDateTime horaLlegadaAlmacen;
 
     // Solo rutas de rescate: la unidad va al punto de la avería, trasvasa 30 min y luego entrega.
-    // El camino empieza en "partida" y pasa por "puntoTrasvase" antes de la primera parada.
+    // Si venía con carga de alta holgura, antes pasa por un almacén (puntoDescarga) para dejarla.
     private String rescataA;
     private Ubicacion partida;
+    private Ubicacion puntoDescarga;
+    private LocalDateTime llegadaDescarga;
+    private String almacenDescarga;
     private Ubicacion puntoTrasvase;
     private LocalDateTime llegadaTrasvase;
     private LocalDateTime finTrasvase;
@@ -63,6 +66,9 @@ public class RutaDTO {
         if (t != null) {
             this.rescataA = t.getUnidadAveriada();
             this.partida = t.getPartida();
+            this.puntoDescarga = t.getPuntoDescarga();
+            this.llegadaDescarga = t.getLlegadaDescarga();
+            this.almacenDescarga = t.getAlmacenDescarga();
             this.puntoTrasvase = t.getPuntoTrasvase();
             this.llegadaTrasvase = t.getLlegada();
             this.finTrasvase = t.getFin();

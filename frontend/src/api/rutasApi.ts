@@ -31,9 +31,12 @@ export interface RutaApi {
   /** Regreso al terminar: almacén con stock más cercano y hora de llegada (el camino ya lo incluye) */
   almacenRetornoCodigo?: string | null;
   horaLlegadaAlmacen?: string | null;
-  /** Solo rutas de rescate: va al punto de la avería, trasvasa 30 min y luego entrega */
+  /** Solo rutas de rescate: va al punto de la avería (dejando carga de alta holgura en almacén si llevaba), trasvasa 30 min y luego entrega */
   rescataA?: string | null;
   partida?: Ubicacion | null;
+  puntoDescarga?: Ubicacion | null;
+  llegadaDescarga?: string | null;
+  almacenDescarga?: string | null;
   puntoTrasvase?: Ubicacion | null;
   llegadaTrasvase?: string | null;
   finTrasvase?: string | null;

@@ -752,12 +752,21 @@ public class MotorSimulacion {
                 historialAverias.registrar(a, enCurso.get(u.getCodigo()));
                 eventos.registrar(instante, "AVERIA", textoAveria(u.getCodigo(), a));
             }
-            // Rescate: una unidad libre o que regresa va a trasvasar la carga (una vez por avería)
+            // Rescate: una unidad libre, regresando o con alta holgura (>= 36 h, dejando su carga en almacén) va a trasvasar
             if (!registroRescates.tieneRescate(a.getCodigo())) {
+                List<com.paqrap.logistics.planificacion.model.ParadaRuta> liberadasRescate = new ArrayList<>();
                 Ruta rescate = com.paqrap.logistics.planificacion.model.PlanificadorTrasvase.planificar(
                         a, enCurso.get(u.getCodigo()), unidadRepository.findAll(), enCurso, instante, almacenes,
-                        "RES-" + a.getCodigo());
+                        "RES-" + a.getCodigo(), liberadasRescate);
                 if (rescate != null) {
+                    for (com.paqrap.logistics.planificacion.model.ParadaRuta p : liberadasRescate) {
+                        if (p.getPedido() != null) pedidoRepository.save(p.getPedido());
+                        paradaRutaRepository.delete(p);
+                    }
+                    if (!liberadasRescate.isEmpty()) {
+                        if (rescate.getAlmacenOrigen() != null) almacenRepository.save(rescate.getAlmacenOrigen());
+                        planificacionPendiente = true;
+                    }
                     Ruta guardada = rutaRepository.save(rescate);
                     guardada.setRescate(rescate.getRescate());
                     registroRescates.registrar(guardada.getId(), rescate.getRescate());
@@ -769,9 +778,16 @@ public class MotorSimulacion {
                     });
                     unidadRepository.save(guardada.getUnidadTransporte());
                     registrarCostosYRutas(List.of(guardada));
-                    eventos.registrar(instante, "RESCATE", "Vehículo " + guardada.getUnidadTransporte().getCodigo()
-                            + " va a socorrer a " + u.getCodigo() + " (trasvase de "
-                            + rescate.getRescate().getCantidadProductos() + " paquetes).");
+                    String avisoRescate = rescate.getRescate().getAlmacenDescarga() != null
+                            ? "Vehículo " + guardada.getUnidadTransporte().getCodigo()
+                                + " deja " + rescate.getRescate().getCantidadDescargada()
+                                + " paquetes de alta holgura en " + rescate.getRescate().getAlmacenDescarga()
+                                + " y va a socorrer a " + u.getCodigo() + " (trasvase de "
+                                + rescate.getRescate().getCantidadProductos() + " paquetes)."
+                            : "Vehículo " + guardada.getUnidadTransporte().getCodigo()
+                                + " va a socorrer a " + u.getCodigo() + " (trasvase de "
+                                + rescate.getRescate().getCantidadProductos() + " paquetes).";
+                    eventos.registrar(instante, "RESCATE", avisoRescate);
                     log.info("{} va a rescatar {} paquetes de {} (trasvase {} a {})",
                             guardada.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
                             u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());
@@ -809,7 +825,7 @@ public class MotorSimulacion {
         java.util.Map<String, Integer> porTrasvasar = new java.util.HashMap<>();
         for (Ruta r : todas) {
             if (r.getEstado() != EstadoRuta.COMPLETADA && r.trasvasePendiente(instante)) {
-                porTrasvasar.merge(r.getRescate().getUnidadAveriada(), r.cargaPendiente(), Integer::sum);
+                porTrasvasar.merge(r.getRescate().getUnidadAveriada(), r.getRescate().getCantidadProductos(), Integer::sum);
             }
         }
         for (UnidadTransporte u : unidadRepository.findAll()) {

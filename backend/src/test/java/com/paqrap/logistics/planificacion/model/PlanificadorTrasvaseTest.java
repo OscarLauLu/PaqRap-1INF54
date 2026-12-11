@@ -169,4 +169,95 @@ class PlanificadorTrasvaseTest {
         assertFalse(rescate.avanzarTramoRescate(DIA.withHour(10).withMinute(50)), "terminó el trasvase");
         assertEquals(FALLA, rescate.origenEntregas());
     }
+
+    @Test
+    void siTodosLosDemasEstanLlenosUnaConAltaHolgura36hDejaSuCargaEnAlmacenYRescata() {
+        // TA05 está EN_RUTA LLENO (24/24) en (32,14) llevando un pedido con 40 h de holgura (>= 36 h)
+        UnidadTransporte ta05 = unidad("TA05", AUTO, EstadoOperativo.EN_RUTA, 32, 14);
+        ParadaRuta paradaHolgada = parada("PED-HOLG", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(40));
+        Ruta rutaTa05 = Ruta.builder().id(3L).codigo("R3").unidadTransporte(ta05).fechaHoraGeneracion(DIA.withHour(9))
+                .estado(EstadoRuta.EN_EJECUCION).paradas(new ArrayList<>(List.of(paradaHolgada))).build();
+        flota.add(ta05);
+        rutas.add(rutaTa05);
+
+        List<ParadaRuta> liberadas = new ArrayList<>();
+        Map<String, Ruta> enCurso = Ruta.rutaEnCursoPorUnidad(rutas);
+        Ruta rescate = PlanificadorTrasvase.planificar(averia(TipoAveria.TIPO_3), rutaAveriada, flota, enCurso,
+                EVENTO, ALMACENES, "RES-HOLG", liberadas);
+
+        assertNotNull(rescate);
+        assertSame(ta05, rescate.getUnidadTransporte());
+        // Deja sus 24 paquetes en Almacén Central (27,14): 5 km desde (32,14) a 40 km/h = 7m30s -> 10:07:30
+        assertEquals(new Ubicacion(27, 14), rescate.getRescate().getPuntoDescarga());
+        assertEquals(DIA.withHour(10).withMinute(7).withSecond(30), rescate.getRescate().getLlegadaDescarga());
+        assertEquals(24, rescate.getRescate().getCantidadDescargada());
+        // Luego va de (27,14) a (40,14): 13 km a 40 km/h = 19m30s -> llega 10:27:00, fin trasvase 10:57:00
+        assertEquals(DIA.withHour(10).withMinute(27), rescate.getRescate().getLlegada());
+        assertEquals(DIA.withHour(10).withMinute(57), rescate.getRescate().getFin());
+        // Pedido holgado vuelve a REGISTRADO y se libera de R3
+        assertEquals(EstadoRuta.COMPLETADA, rutaTa05.getEstado());
+        assertTrue(rutaTa05.getParadas().isEmpty());
+        assertEquals(List.of(paradaHolgada), liberadas);
+        assertEquals(EstadoPedido.REGISTRADO, paradaHolgada.getPedido().getEstado());
+        assertNull(paradaHolgada.getPedido().getUnidadAsignadaId());
+        // Carga a bordo: 24 camino al almacén, 0 camino al rescate/trasvase, 18 al terminar trasvase
+        assertEquals(24, rescate.cargaABordo(DIA.withHour(10).withMinute(3)));
+        assertEquals(0, rescate.cargaABordo(DIA.withHour(10).withMinute(15)));
+        assertEquals(18, rescate.cargaABordo(DIA.withHour(11)));
+    }
+
+    @Test
+    void siHayVehiculoEnRutaNoLlenoRescataSinDejarCargaEnAlmacen() {
+        // TA05 va al 50% (12/24): tiene 12 libres, le cabe PED-8 (8) sin soltar su propia carga
+        UnidadTransporte ta05 = unidad("TA05", AUTO, EstadoOperativo.EN_RUTA, 35, 14);
+        ParadaRuta propia = parada("PED-PROP", 12, 55, 14, DIA.withHour(11), EVENTO.plusHours(10));
+        Ruta rutaTa05 = Ruta.builder().id(3L).codigo("R3").unidadTransporte(ta05).fechaHoraGeneracion(DIA.withHour(9))
+                .estado(EstadoRuta.EN_EJECUCION).paradas(new ArrayList<>(List.of(propia))).build();
+        flota.add(ta05);
+        rutas.add(rutaTa05);
+
+        Ruta rescate = planificar(averia(TipoAveria.TIPO_3), EVENTO);
+
+        assertNotNull(rescate);
+        assertSame(ta05, rescate.getUnidadTransporte());
+        assertNull(rescate.getRescate().getPuntoDescarga(), "no va al almacén: rescata con su espacio libre");
+        assertEquals(8, rescate.getRescate().getCantidadProductos());
+        assertEquals(12, rescate.getRescate().getCantidadPropiaPrevia());
+        assertEquals(12, rescate.cargaABordo(DIA.withHour(10).withMinute(15)), "lleva sus 12 paquetes durante el trasvase");
+        assertEquals(20, rescate.cargaABordo(DIA.withHour(11)), "tras el trasvase lleva 12 propios + 8 rescatados");
+    }
+
+    @Test
+    void siQuedaAlgunVehiculoSinLlenarseNoSeDescargaCargaHolgadaEnAlmacen() {
+        // TB01 está EN_RUTA pero NO llena (1/4), así que no están llenos todos los demás vehículos
+        UnidadTransporte tb01 = unidad("TB01", BICI, EstadoOperativo.EN_RUTA, 30, 14);
+        Ruta rutaTb01 = Ruta.builder().id(4L).codigo("R4").unidadTransporte(tb01).fechaHoraGeneracion(DIA.withHour(9))
+                .estado(EstadoRuta.EN_EJECUCION)
+                .paradas(new ArrayList<>(List.of(parada("PED-BICI", 1, 31, 14, DIA.withHour(10).withMinute(30), EVENTO.plusHours(6)))))
+                .build();
+        // TA05 está lleno (24/24) con alta holgura (>= 36 h)
+        UnidadTransporte ta05 = unidad("TA05", AUTO, EstadoOperativo.EN_RUTA, 32, 14);
+        ParadaRuta paradaHolgada = parada("PED-HOLG", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(40));
+        Ruta rutaTa05 = Ruta.builder().id(3L).codigo("R3").unidadTransporte(ta05).fechaHoraGeneracion(DIA.withHour(9))
+                .estado(EstadoRuta.EN_EJECUCION).paradas(new ArrayList<>(List.of(paradaHolgada))).build();
+        flota.addAll(List.of(tb01, ta05));
+        rutas.addAll(List.of(rutaTb01, rutaTa05));
+
+        assertNull(planificar(averia(TipoAveria.TIPO_3), EVENTO));
+        assertEquals(EstadoRuta.EN_EJECUCION, rutaTa05.getEstado());
+    }
+
+    @Test
+    void unidadConHolguraMenorA36HorasNoDejaSuCargaParaRescatar() {
+        UnidadTransporte ta05 = unidad("TA05", AUTO, EstadoOperativo.EN_RUTA, 32, 14);
+        ParadaRuta paradaNoHolgada = parada("PED-20H", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(20));
+        Ruta rutaTa05 = Ruta.builder().id(3L).codigo("R3").unidadTransporte(ta05).fechaHoraGeneracion(DIA.withHour(9))
+                .estado(EstadoRuta.EN_EJECUCION).paradas(new ArrayList<>(List.of(paradaNoHolgada))).build();
+        flota.add(ta05);
+        rutas.add(rutaTa05);
+
+        assertNull(planificar(averia(TipoAveria.TIPO_3), EVENTO));
+        assertEquals(EstadoRuta.EN_EJECUCION, rutaTa05.getEstado());
+        assertEquals(1, rutaTa05.getParadas().size());
+    }
 }

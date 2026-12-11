@@ -489,7 +489,7 @@ public class SimulacionSession {
         Map<String, Integer> porTrasvasar = new HashMap<>();
         for (Ruta r : rutas) {
             if (r.getEstado() != EstadoRuta.COMPLETADA && r.trasvasePendiente(instante)) {
-                porTrasvasar.merge(r.getRescate().getUnidadAveriada(), r.cargaPendiente(), Integer::sum);
+                porTrasvasar.merge(r.getRescate().getUnidadAveriada(), r.getRescate().getCantidadProductos(), Integer::sum);
             }
         }
         for (UnidadTransporte u : unidades) {
@@ -554,9 +554,16 @@ public class SimulacionSession {
                     registrarCostosYRutas(List.of(rescate));
                     averiasConRescate.add(a.getCodigo());
                     enCurso = Ruta.rutaEnCursoPorUnidad(rutas);
-                    eventos.registrar(instante, "RESCATE", "Vehículo " + rescate.getUnidadTransporte().getCodigo()
-                            + " va a socorrer a " + u.getCodigo() + " (trasvase de "
-                            + rescate.getRescate().getCantidadProductos() + " paquetes).");
+                    String avisoRescate = rescate.getRescate().getAlmacenDescarga() != null
+                            ? "Vehículo " + rescate.getUnidadTransporte().getCodigo()
+                                + " deja " + rescate.getRescate().getCantidadDescargada()
+                                + " paquetes de alta holgura en " + rescate.getRescate().getAlmacenDescarga()
+                                + " y va a socorrer a " + u.getCodigo() + " (trasvase de "
+                                + rescate.getRescate().getCantidadProductos() + " paquetes)."
+                            : "Vehículo " + rescate.getUnidadTransporte().getCodigo()
+                                + " va a socorrer a " + u.getCodigo() + " (trasvase de "
+                                + rescate.getRescate().getCantidadProductos() + " paquetes).";
+                    eventos.registrar(instante, "RESCATE", avisoRescate);
                     log.info("Sesión {}: {} va a rescatar {} paquetes de {} (trasvase {} a {})", sessionId,
                             rescate.getUnidadTransporte().getCodigo(), rescate.getRescate().getCantidadProductos(),
                             u.getCodigo(), rescate.getRescate().getLlegada(), rescate.getRescate().getFin());

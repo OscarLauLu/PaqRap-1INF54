@@ -236,10 +236,21 @@ export const App: React.FC = () => {
         const salida = parsearFechaLocal(r.fechaHoraGeneracion);
         const horarioParadas: NonNullable<RutaMapa['horario']>['paradas'] = [];
         let horarioCompleto = salida !== null;
-        // Ruta de rescate: antes de las entregas va al punto de la avería y trasvasa (30 min)
+        // Ruta de rescate: si venía con alta holgura primero pasa por un almacén a dejar su carga,
+        // luego va al punto de la avería y trasvasa (30 min)
+        if (r.puntoDescarga) {
+          const puntoDesc = r.puntoDescarga;
+          const d = camino.findIndex((c, k) => k >= buscarDesde && mismaUbicacion(c, puntoDesc));
+          const llegadaDesc = parsearFechaLocal(r.llegadaDescarga);
+          if (d === -1 || llegadaDesc === null) horarioCompleto = false;
+          else {
+            horarioParadas.push({ idx: d, llegada: llegadaDesc, salida: llegadaDesc });
+            buscarDesde = d;
+          }
+        }
         if (r.puntoTrasvase) {
           const punto = r.puntoTrasvase;
-          const i = camino.findIndex((c, k) => k >= 1 && mismaUbicacion(c, punto));
+          const i = camino.findIndex((c, k) => k >= (r.puntoDescarga ? buscarDesde : 1) && mismaUbicacion(c, punto));
           const llegada = parsearFechaLocal(r.llegadaTrasvase);
           const fin = parsearFechaLocal(r.finTrasvase);
           if (i === -1 || llegada === null || fin === null) horarioCompleto = false;
