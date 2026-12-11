@@ -992,19 +992,17 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </div>
             </Tarjeta>
 
-            {/* Solo aparece cuando hay alguien en refrigerio; el resto del tiempo es un estado más de la lista */}
-            {refrigerios.length > 0 && (
-              <Tarjeta
-                titulo={`En refrigerio (${refrigerios.length})`}
-                Icono={Coffee}
-                id="tarjeta-refrigerio"
-                insignia={{ texto: `${refrigerios.length} comiendo`, tono: 'gris' }}
-                abierta={abiertas.has('refrigerio')}
-                onToggle={() => toggleSection('refrigerio')}
-              >
-                <RefrigeriosPanel refrigerios={refrigerios} onSelectUnidad={onSelectUnidad} />
-              </Tarjeta>
-            )}
+            {/* En refrigerio: conductores comiendo en el almacén y cuánto les queda */}
+            <Tarjeta
+              titulo={`En refrigerio (${refrigerios.length})`}
+              Icono={Coffee}
+              id="tarjeta-refrigerio"
+              insignia={{ texto: refrigerios.length > 0 ? `${refrigerios.length} comiendo` : 'nadie', tono: 'gris' }}
+              abierta={abiertas.has('refrigerio')}
+              onToggle={() => toggleSection('refrigerio')}
+            >
+              <RefrigeriosPanel refrigerios={refrigerios} onSelectUnidad={onSelectUnidad} />
+            </Tarjeta>
           </>
         )}
 
