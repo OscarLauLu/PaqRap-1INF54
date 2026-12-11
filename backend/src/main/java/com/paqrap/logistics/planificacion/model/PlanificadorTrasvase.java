@@ -152,10 +152,8 @@ public final class PlanificadorTrasvase {
                     propias, punto, instante, c.llegada(), c.fin(), c.km(), rescatadas, cargaRescatada, almacenes, codigoRuta);
         }
 
-        // 3. Respaldo por alta holgura (>= 36 h): solo cuando TODOS los demás vehículos operativos están llenos
-        //    (ninguno disponible, ninguno regresando vacío y ninguno con espacio libre).
-        if (hayAlgunVehiculoConEspacio(flota, enCurso, averiada)) return null;
-
+        // 3. Respaldo por alta holgura (>= 36 h): solo se llega aquí si ningún vehículo libre/vacío (paso 1)
+        //    ni ningún vehículo en ruta con espacio libre suficiente (paso 2) pudo rescatar la avería.
         LocalDateTime corteAltaHolgura = instante.plusHours(HOLGURA_ALTA_HORAS);
         boolean averiadaTieneUrgentes = pendientes.stream().anyMatch(p ->
                 p.getPedido().getPlazoLimiteEntrega() != null
@@ -198,26 +196,6 @@ public final class PlanificadorTrasvase {
                     c.km(), rescatadas, carga, almacenes, codigoRuta);
         }
         return null;
-    }
-
-    /**
-     * true si existe al menos otro vehículo operativo (DISPONIBLE o EN_RUTA) que NO está lleno
-     * (carga pendiente &lt; capacidad máxima). El rescate dejando pedidos de alta holgura en almacén
-     * solo se activa cuando todos los demás vehículos están llenos.
-     */
-    private static boolean hayAlgunVehiculoConEspacio(Collection<UnidadTransporte> flota,
-                                                      Map<String, Ruta> enCurso,
-                                                      UnidadTransporte averiada) {
-        for (UnidadTransporte u : flota) {
-            if (u == averiada || u.isDadaDeBaja() || u.getTipo() == null) continue;
-            if (u.getEstadoOperativo() == EstadoOperativo.DISPONIBLE) return true;
-            if (u.getEstadoOperativo() == EstadoOperativo.EN_RUTA) {
-                Ruta r = enCurso.get(u.getCodigo());
-                int carga = r != null ? r.cargaPendiente() : 0;
-                if (carga < u.getTipo().getCapacidadMaxima()) return true;
-            }
-        }
-        return false;
     }
 
     /** Verifica que, tras desviarse y trasvasar, todas las paradas propias sigan llegando dentro de su plazo. */

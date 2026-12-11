@@ -228,14 +228,14 @@ class PlanificadorTrasvaseTest {
     }
 
     @Test
-    void siQuedaAlgunVehiculoSinLlenarseNoSeDescargaCargaHolgadaEnAlmacen() {
-        // TB01 está EN_RUTA pero NO llena (1/4), así que no están llenos todos los demás vehículos
+    void siOtroVehiculoNoLlenoNoTieneCapacidadSuficienteIgualRescataElDeAltaHolgura() {
+        // TB01 está EN_RUTA (1/4), pero sus 3 espacios libres no alcanzan para PED-8 (8) ni PED-10 (10)
         UnidadTransporte tb01 = unidad("TB01", BICI, EstadoOperativo.EN_RUTA, 30, 14);
         Ruta rutaTb01 = Ruta.builder().id(4L).codigo("R4").unidadTransporte(tb01).fechaHoraGeneracion(DIA.withHour(9))
                 .estado(EstadoRuta.EN_EJECUCION)
                 .paradas(new ArrayList<>(List.of(parada("PED-BICI", 1, 31, 14, DIA.withHour(10).withMinute(30), EVENTO.plusHours(6)))))
                 .build();
-        // TA05 está lleno (24/24) con alta holgura (>= 36 h)
+        // TA05 está lleno (24/24) con alta holgura (>= 36 h): debe dejar su carga en almacén y rescatar
         UnidadTransporte ta05 = unidad("TA05", AUTO, EstadoOperativo.EN_RUTA, 32, 14);
         ParadaRuta paradaHolgada = parada("PED-HOLG", 24, 60, 20, DIA.withHour(11), EVENTO.plusHours(40));
         Ruta rutaTa05 = Ruta.builder().id(3L).codigo("R3").unidadTransporte(ta05).fechaHoraGeneracion(DIA.withHour(9))
@@ -243,8 +243,10 @@ class PlanificadorTrasvaseTest {
         flota.addAll(List.of(tb01, ta05));
         rutas.addAll(List.of(rutaTb01, rutaTa05));
 
-        assertNull(planificar(averia(TipoAveria.TIPO_3), EVENTO));
-        assertEquals(EstadoRuta.EN_EJECUCION, rutaTa05.getEstado());
+        Ruta rescate = planificar(averia(TipoAveria.TIPO_3), EVENTO);
+        assertNotNull(rescate);
+        assertSame(ta05, rescate.getUnidadTransporte());
+        assertEquals(new Ubicacion(27, 14), rescate.getRescate().getPuntoDescarga());
     }
 
     @Test
