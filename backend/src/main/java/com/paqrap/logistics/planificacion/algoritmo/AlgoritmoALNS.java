@@ -52,8 +52,12 @@ import java.util.Random;
 @Component("algoritmoALNS")
 public class AlgoritmoALNS implements AlgoritmoRuteo {
 
+    /** Semilla fija por defecto para corridas reproducibles. */
+    public static final long SEMILLA_DEFECTO = 42L;
+
     private final AlmacenRepository almacenRepository;
-    private Random random = new Random();
+    private long semilla = SEMILLA_DEFECTO;
+    private Random random = new Random(SEMILLA_DEFECTO);
 
     private double temperaturaInicial = 1000.0;    // T0 = 1000 (más iteraciones de exploración)
     private double enfriamiento = 0.9995;           // c = 0.9995 (~13,800 iteraciones hasta T=0.1)
@@ -66,6 +70,7 @@ public class AlgoritmoALNS implements AlgoritmoRuteo {
     private double costoUltimaSolucion = 0.0;
 
     public void setSemilla(long seed) {
+        this.semilla = seed;
         this.random = new Random(seed);
     }
 

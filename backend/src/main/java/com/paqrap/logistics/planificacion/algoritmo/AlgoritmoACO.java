@@ -43,9 +43,13 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component("algoritmoACO")
 public class AlgoritmoACO implements AlgoritmoRuteo {
 
+    /** Semilla fija por defecto para que dos corridas con los mismos datos sean reproducibles. */
+    public static final long SEMILLA_DEFECTO = 42L;
+
     private ConfigACO config = new ConfigACO();
     private final Map<String, Map<String, Double>> pheromone = new ConcurrentHashMap<>();
-    private final Random random = new Random();
+    private long semilla = SEMILLA_DEFECTO;
+    private final Random random = new Random(SEMILLA_DEFECTO);
 
     private double costoUltimaSolucion = 0.0;
 
@@ -82,6 +86,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
     }
 
     public void setSemilla(long seed) {
+        this.semilla = seed;
         this.random.setSeed(seed);
     }
 
@@ -103,6 +108,9 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
         if (pedidos == null || pedidos.isEmpty() || flota == null || flota.isEmpty()) {
             return new ArrayList<>();
         }
+        // Reiniciar feromonas y semilla al inicio de cada ciclo para resultados reproducibles
+        pheromone.clear();
+        random.setSeed(semilla);
 
         log.info("Ejecutando {} con {} pedidos y {} unidades disponibles...",
                 obtenerNombre(), pedidos.size(), flota.size());
@@ -156,7 +164,11 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
                 if (cmpTime != 0) return cmpTime;
                 int cap1 = (v1.getTipo() != null) ? v1.getTipo().getCapacidadMaxima() : 24;
                 int cap2 = (v2.getTipo() != null) ? v2.getTipo().getCapacidadMaxima() : 24;
-                return Integer.compare(cap1, cap2);
+                int cmpCap = Integer.compare(cap1, cap2);
+                if (cmpCap != 0) return cmpCap;
+                String c1 = v1.getCodigo() != null ? v1.getCodigo() : "";
+                String c2 = v2.getCodigo() != null ? v2.getCodigo() : "";
+                return c1.compareTo(c2);
             });
 
             for (UnidadTransporte vehiculo : flota) {
@@ -242,13 +254,15 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
         Hormiga mejorGlobal = null;
         for (int it = 0; it < config.getIterations(); it++) {
             
-            // Procesamiento en Paralelo: Multihilo nativo de Java para explotar todos los núcleos (vCPUs)
+            // Procesamiento en Paralelo con semilla determinista por hormiga (reproducible aunque corra en paralelo)
             final LocalDateTime tInicio = horaInicio;
+            final long baseSeed = java.util.Objects.hash(semilla, vehiculo.getCodigo(), it);
             List<Hormiga> hormigas = java.util.stream.IntStream.range(0, m)
                     .parallel()
                     .mapToObj(k -> {
+                        Random rngHormiga = new Random(baseSeed * 31L + k);
                         Hormiga ant = new Hormiga();
-                        construirRuta(ant, vehiculo, origen, pedidosPendientes, red, tInicio, limiteRetorno);
+                        construirRuta(ant, vehiculo, origen, pedidosPendientes, red, tInicio, limiteRetorno, rngHormiga);
                         return ant;
                     })
                     .collect(java.util.stream.Collectors.toList());
@@ -278,7 +292,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
     }
 
     private void construirRuta(Hormiga ant, UnidadTransporte vehiculo, Nodo origen, List<Pedido> pedidosPendientes,
-                               RedVial red, LocalDateTime horaInicio, LocalDateTime limiteRetorno) {
+                               RedVial red, LocalDateTime horaInicio, LocalDateTime limiteRetorno, Random rng) {
         Nodo current = origen;
         LocalDateTime tiempo = horaInicio;
         double velocidadKmH = (vehiculo.getTipo() != null && vehiculo.getTipo().getVelocidadPromedioKmH() > 0)
@@ -363,7 +377,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
             final int grupoObjetivo = mejorGrupo;
             candidatos.removeIf(c -> grupoUrgencia(c, ahoraEval) > grupoObjetivo);
 
-            Pedido elegido = seleccionarSiguientePedido(current, costoKm, candidatos, distancias, llegadas, red);
+            Pedido elegido = seleccionarSiguientePedido(current, costoKm, candidatos, distancias, llegadas, red, rng);
             double d = distancias.get(elegido);
             double costoTramo = d * costoKm;
             LocalDateTime llegada = llegadas.get(elegido);
@@ -408,7 +422,7 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
 
     private Pedido seleccionarSiguientePedido(Nodo current, double costoPorKm, List<Pedido> candidatos,
                                               Map<Pedido, Double> distancias, Map<Pedido, LocalDateTime> llegadas,
-                                              RedVial red) {
+                                              RedVial red, Random rng) {
         double suma = 0.0;
         Map<Pedido, Double> valores = new HashMap<>();
 
@@ -430,8 +444,8 @@ public class AlgoritmoACO implements AlgoritmoRuteo {
             suma += valor;
         }
 
-        if (suma <= 0.0) return candidatos.get(random.nextInt(candidatos.size()));
-        double rand = random.nextDouble() * suma;
+        if (suma <= 0.0) return candidatos.get(rng.nextInt(candidatos.size()));
+        double rand = rng.nextDouble() * suma;
         double acc = 0.0;
         for (Pedido o : candidatos) {
             acc += valores.get(o);
