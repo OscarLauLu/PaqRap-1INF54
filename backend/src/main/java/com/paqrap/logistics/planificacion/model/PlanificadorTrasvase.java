@@ -45,6 +45,8 @@ public final class PlanificadorTrasvase {
 
     /** Holgura mínima restante (h) para considerar seguro devolver un pedido REGULAR_36H al almacén. */
     public static final long HOLGURA_MIN_DESCARGA_HORAS = 12;
+    /** Umbral de holgura restante (h) por debajo del cual un pedido está en riesgo (ÁMBAR o ROJO). */
+    public static final long HOLGURA_EN_RIESGO_HORAS = 12;
     /** Umbral de holgura restante (h) para pedidos sin TipoEntrega explícito (pruebas). */
     public static final long HOLGURA_ALTA_HORAS = 24;
 
@@ -250,7 +252,52 @@ public final class PlanificadorTrasvase {
                         c.km(), List.of(parcial), carga, almacenes, codigoRuta);
             }
         }
+
+        // 4. Último recurso: si hay pedidos en riesgo (< 12 h, ÁMBAR o ROJO) y no hay nadie libre, con espacio
+        //    ni con carga de alta holgura que pueda socorrerlos, se llama a una unidad EN_REFRIGERIO.
+        List<ParadaRuta> enRiesgo = pendientes.stream()
+                .filter(p -> esEnRiesgo(p.getPedido(), instante))
+                .toList();
+        if (enRiesgo.isEmpty()) return null;
+
+        List<Candidata> enRefrigerio = new ArrayList<>();
+        for (UnidadTransporte u : flota) {
+            if (u == averiada || u.isDadaDeBaja() || u.getTipo() == null || u.getUbicacionActual() == null) continue;
+            if (u.getEstadoOperativo() != EstadoOperativo.EN_REFRIGERIO) continue;
+            int km = distancia(u.getUbicacionActual(), punto);
+            LocalDateTime llegada = instante.plusSeconds(segundos(km, u));
+            LocalDateTime fin = llegada.plusMinutes(TramoRescate.DURACION_TRASVASE_MIN);
+            if (fin.isAfter(limite)) continue;
+            enRefrigerio.add(new Candidata(u, null, null, null, 0, llegada, fin, km));
+        }
+        enRefrigerio.sort(Comparator.comparing(Candidata::llegada)
+                .thenComparing(c -> -c.u().getTipo().getCapacidadMaxima())
+                .thenComparing(c -> c.u().getCodigo()));
+
+        for (Candidata c : enRefrigerio) {
+            List<ParadaRuta> rescatadas = seleccionarParadas(enRiesgo, c.u().getTipo().getCapacidadMaxima());
+            if (rescatadas.isEmpty()) continue;
+            int carga = rescatadas.stream().mapToInt(p -> p.getPedido().getCantidadUnidades()).sum();
+            return armarRuta(a, averiada, rutaAveriada, c.u(), null, null, null, 0, 0,
+                    List.of(), punto, instante, c.llegada(), c.fin(), c.km(), rescatadas, carga, almacenes, codigoRuta);
+        }
+        if (dividirPedido != null) {
+            for (Candidata c : enRefrigerio) {
+                int cap = c.u().getTipo().getCapacidadMaxima();
+                ParadaRuta parcial = crearParadaParcialSiCumple(enRiesgo, cap, punto, c.fin(), c.u(), dividirPedido);
+                if (parcial == null) continue;
+                int carga = parcial.getPedido().getCantidadUnidades();
+                return armarRuta(a, averiada, rutaAveriada, c.u(), null, null, null, 0, 0,
+                        List.of(), punto, instante, c.llegada(), c.fin(), c.km(), List.of(parcial), carga, almacenes, codigoRuta);
+            }
+        }
         return null;
+    }
+
+    /** true si el pedido está en riesgo (holgura restante < 12 h: semáforo ÁMBAR o ROJO). */
+    private static boolean esEnRiesgo(Pedido p, LocalDateTime instante) {
+        return p != null && p.getPlazoLimiteEntrega() != null
+                && p.getPlazoLimiteEntrega().isBefore(instante.plusHours(HOLGURA_EN_RIESGO_HORAS));
     }
 
     /** Verifica si la unidad puede llevar parte del pedido más urgente y entregarla dentro de su plazo. */

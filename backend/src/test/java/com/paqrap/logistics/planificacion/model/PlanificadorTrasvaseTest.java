@@ -296,4 +296,22 @@ class PlanificadorTrasvaseTest {
         assertEquals(8, rescate.getRescate().getCantidadProductos());
         assertEquals(16, grande.getPedido().getCantidadUnidades(), "quedan 16 u en TA01 para otras unidades");
     }
+
+    @Test
+    void unidadEnRefrigerioSoloRescataSiElPedidoEstaEnRiesgoYNoHayNadieMas() {
+        UnidadTransporte taRef = unidad("TA09", AUTO, EstadoOperativo.EN_REFRIGERIO, 27, 14);
+        flota.add(taRef);
+
+        // Si los pedidos de TA01 NO están en riesgo (>= 12 h), NO se interrumpe el refrigerio
+        paraDiez.getPedido().setPlazoLimiteEntrega(EVENTO.plusHours(24));
+        paraOcho.getPedido().setPlazoLimiteEntrega(EVENTO.plusHours(24));
+        assertNull(planificar(averia(TipoAveria.TIPO_3), EVENTO));
+
+        // Si un pedido está en riesgo (< 12 h) y no hay nadie más, sí acude la unidad en refrigerio
+        paraOcho.getPedido().setPlazoLimiteEntrega(EVENTO.plusHours(4));
+        Ruta rescate = planificar(averia(TipoAveria.TIPO_3), EVENTO);
+        assertNotNull(rescate);
+        assertSame(taRef, rescate.getUnidadTransporte());
+        assertEquals(List.of(paraOcho), rescate.getParadas(), "solo rescata el pedido en riesgo");
+    }
 }
